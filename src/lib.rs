@@ -6,9 +6,17 @@
 //! - [`shim`]: `jj-bolt-git`, the transparent `git.executable-path` shim that
 //!   verifies fetched refs (with atomic rollback on mismatch) and stamps
 //!   unpushed commits on `jj git push` while preserving `change-id`.
+//! - [`boundaries`]: cross-boundary BLAKE3 provenance helpers for web forges
+//!   (invisible Markdown `<!-- bolt:v1 ... -->` comments), RFC 5322 email patch
+//!   headers (`X-Bolt-*`), digest-bound tags, OCI container annotations,
+//!   in-toto/SLSA `DigestSet`s, Cargo `[package.metadata.bolt]`, and Python
+//!   `pyproject.toml` `[tool.bolt]`.
 //! - [`cli`]: `jj-bolt` user CLI (`enable`, `disable`, `fsck`, `check`, `id`,
-//!   `coverage`, `policy`, `version`).
+//!   `log`, `coverage`, `policy`, `forge-comment`, `verify-forge-comment`,
+//!   `patch-headers`, `verify-patch-headers`, `tag-name`, `release-meta`,
+//!   `version`).
 
+pub mod boundaries;
 pub mod cli;
 pub mod shim;
 pub mod state;

@@ -19,14 +19,14 @@ FAULTS = [
     (
         "skip_fetch_verification",
         "src/shim.rs",
-        "    for u in &updated_refs {\n        if let Err(msg) = verify_fetched_ref(&mut repo, &ctx, u, &missing_policy, &mut warnings) {",
-        "    for u in &updated_refs {\n        let _ = (&mut repo, &ctx, u, &missing_policy, &mut warnings);\n        if let Err::<(), String>(msg) = Ok(()) {",
+        "        for u in &verify_targets {\n            verify_fetched_ref(&mut repo, &ctx, u, &missing_policy, &mut warnings)?;\n        }",
+        "        let _ = (&mut repo, &ctx, &verify_targets, &missing_policy, &mut warnings);",
     ),
     (
         "skip_fetch_rollback",
         "src/shim.rs",
-        "        rollback_fetched_refs(real_git, &repo.git_dir, &updated_refs);",
-        "        let _ = (real_git, &repo.git_dir, &updated_refs);",
+        "        if let Some(gd) = &git_dir_abs {\n            rollback_fetched_refs(real_git, gd, &mutated_refs);\n        }",
+        "        let _ = (&git_dir_abs, &mutated_refs);",
     ),
     (
         "skip_push_stamping",
@@ -36,9 +36,9 @@ FAULTS = [
     ),
     (
         "skip_id_verification",
-        "src/cli.rs",
-        "    let rep = verify_commit_chain(&mut repo, &ctx, &commit_oid, None, true, true).map_err(|e| e.message)?;\n    let dig = rep.digest.ok_or_else(|| \"missing computed tip digest\".to_string())?;",
-        "    let mut cache = git_bolt::chain::DigestCache::memory_only();\n    let dig = git_bolt::chain::compute_commit_digest(&mut repo, &ctx, &commit_oid, &mut cache).map_err(|e| e.message)?;",
+        "src/boundaries.rs",
+        "    let rep = verify_commit_chain(repo, &ctx, &commit_sha1, None, true, true).map_err(|e| e.message)?;\n    let commit_b3 = rep.digest.ok_or_else(|| \"missing verified commit BLAKE3 digest\".to_string())?;",
+        "    let mut c0 = DigestCache::memory_only();\n    let commit_b3 = compute_commit_digest(repo, &ctx, &commit_sha1, &mut c0).map_err(|e| e.message)?;\n    let rep = git_bolt::chain::VerifyReport { commit_oid: commit_sha1, digest: Some(commit_b3), carrying_commits: 0, plain_commits: 0, tip_carries_lines: false, shallow_boundary_hit: false };",
     ),
 ]
 

@@ -394,3 +394,121 @@ fn signed_commits_and_remote_plain_history_untouched_on_push() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn deletion_push_scope_config_working_copy_id_and_cross_boundary_commands() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let root = temp_dir("boundaries-and-audit");
+    let (up, _c1) = create_upstream_with_carrying_commit(&root);
+    let home = root.join("bob-home");
+    fs::create_dir_all(&home).unwrap();
+    run_jj(&root, &home, &["config", "set", "--user", "user.name", "Bob"]);
+    run_jj(&root, &home, &["config", "set", "--user", "user.email", "bob@example.com"]);
+    let real_git = jj_bolt::shim::resolve_real_git().unwrap();
+    run_jj(&root, &home, &["config", "set", "--user", "git.executable-path", real_git.to_str().unwrap()]);
+    run_jj(&root, &home, &["config", "set", "--user", "aliases.bolt", "[\"status\"]"]);
+
+    let bob = root.join("bob");
+    run_jj(&root, &home, &["git", "clone", up.to_str().unwrap(), bob.to_str().unwrap()]);
+
+    // 1. Repo-scoped `enable --repo --with-template` then `disable --repo` must NOT clobber user config!
+    let en_repo = run_jj_bolt_raw(&bob, &home, &["enable", "--repo", "--with-template"]);
+    assert!(en_repo.status.success(), "enable --repo failed: {}", String::from_utf8_lossy(&en_repo.stderr));
+    let dis_repo = run_jj_bolt_raw(&bob, &home, &["disable", "--repo"]);
+    assert!(dis_repo.status.success(), "disable --repo failed: {}", String::from_utf8_lossy(&dis_repo.stderr));
+    let repo_cfg = run_jj(&bob, &home, &["config", "list", "--repo"]);
+    let repo_cfg_s = String::from_utf8_lossy(&repo_cfg.stdout);
+    assert!(!repo_cfg_s.contains("git.executable-path"), "disable --repo must not materialize inherited git.executable-path: {repo_cfg_s}");
+    let user_alias = run_jj(&bob, &home, &["config", "get", "aliases.bolt"]);
+    assert!(String::from_utf8_lossy(&user_alias.stdout).contains("status"), "preexisting user aliases.bolt must remain intact");
+
+    // Re-enable at repo level with template for the live workflow tests!
+    assert!(run_jj_bolt_raw(&bob, &home, &["enable", "--repo", "--with-template"]).status.success());
+
+    // 2. Working-copy snapshotting: editing a file immediately changes `jj-bolt id @`!
+    run_jj(&bob, &home, &["new", "main@origin"]);
+    fs::write(bob.join("live.txt"), "v1\n").unwrap();
+    let id1 = String::from_utf8_lossy(&run_jj_bolt_raw(&bob, &home, &["id", "@"]).stdout).trim().to_owned();
+    assert_eq!(id1.len(), 64);
+    fs::write(bob.join("live.txt"), "v2-modified\n").unwrap();
+    let id2 = String::from_utf8_lossy(&run_jj_bolt_raw(&bob, &home, &["id", "@"]).stdout).trim().to_owned();
+    assert_eq!(id2.len(), 64);
+    assert_ne!(id1, id2, "jj-bolt id @ must snapshot working copy so edits change ID immediately");
+
+    // 3. Push topic bookmark, then DELETE it with `jj git push --deleted` BEFORE fetching (lease translation on delete)!
+    run_jj(&bob, &home, &["describe", "-m", "topic to delete"]);
+    run_jj(&bob, &home, &["bookmark", "create", "topic", "-r", "@"]);
+    run_jj(&bob, &home, &["git", "push", "--bookmark", "topic"]);
+    run_jj(&bob, &home, &["bookmark", "delete", "topic"]);
+    run_jj(&bob, &home, &["git", "push", "--deleted"]);
+    let topic_ref = Command::new("git").args(["--git-dir", up.to_str().unwrap(), "show-ref", "--verify", "refs/heads/topic"]).output().unwrap();
+    assert!(!topic_ref.status.success(), "deletion push must delete remote topic branch cleanly");
+
+    // 4. Cross-boundary commands: forge-comment (+ squash --tree-only), patch-headers, tag-name, release-meta, log, and [bolt] template!
+    let fc_out = run_jj_bolt_raw(&bob, &home, &["forge-comment", "@"]);
+    assert!(fc_out.status.success(), "forge-comment failed: {}", String::from_utf8_lossy(&fc_out.stderr));
+    let fc = String::from_utf8_lossy(&fc_out.stdout).trim().to_owned();
+    assert!(fc.starts_with("<!-- bolt:v1 commit="));
+    let vfc_ok = run_jj_bolt_raw(&bob, &home, &["verify-forge-comment", "@", "--text", &format!("PR body\n\n{fc}\n")]);
+    assert!(vfc_ok.status.success(), "verify-forge-comment failed: {}", String::from_utf8_lossy(&vfc_ok.stderr));
+
+    // Simulate a squash commit with identical tree but different message/commit ID -> fails full, passes --tree-only!
+    run_jj(&bob, &home, &["new", "main@origin"]);
+    fs::write(bob.join("live.txt"), "v2-modified\n").unwrap();
+    run_jj(&bob, &home, &["describe", "-m", "squashed PR (#99)"]);
+    let vfc_full_fail = run_jj_bolt_raw(&bob, &home, &["verify-forge-comment", "@", "--text", &fc]);
+    assert!(!vfc_full_fail.status.success(), "different commit must fail full verify-forge-comment");
+    let vfc_tree_ok = run_jj_bolt_raw(&bob, &home, &["verify-forge-comment", "@", "--tree-only", "--text", &fc]);
+    assert!(vfc_tree_ok.status.success(), "squash commit with same tree must pass --tree-only: {}", String::from_utf8_lossy(&vfc_tree_ok.stderr));
+
+    // RFC 5322 patch-headers + verify-patch-headers via stdin
+    let ph_out = run_jj_bolt_raw(&bob, &home, &["patch-headers", "@"]);
+    assert!(ph_out.status.success());
+    let ph = String::from_utf8_lossy(&ph_out.stdout).into_owned();
+    assert!(ph.contains("X-Bolt-Version: 1\n"));
+    let mbox = format!("From: Bob <bob@example.com>\nSubject: [PATCH] squash\n{ph}\nBody line\n");
+    let mut vph = Command::new(jj_bolt_bin())
+        .args(["verify-patch-headers", "@"])
+        .current_dir(&bob)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("PATH", path_with_bins())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    vph.stdin.as_mut().unwrap().write_all(mbox.as_bytes()).unwrap();
+    let vph_out = vph.wait_with_output().unwrap();
+    assert!(vph_out.status.success(), "verify-patch-headers failed: {}", String::from_utf8_lossy(&vph_out.stderr));
+
+    // tag-name + release-meta + [bolt] log template badge + jj-bolt log
+    let tag_out = run_jj_bolt_raw(&bob, &home, &["tag-name", "v1.0.0", "@"]);
+    assert!(tag_out.status.success());
+    let tag_name = String::from_utf8_lossy(&tag_out.stdout).trim().to_owned();
+    assert!(tag_name.starts_with("v1.0.0+blake3-"));
+    run_jj(&bob, &home, &["bookmark", "create", &tag_name, "-r", "@"]);
+    let jj_log_badge = run_jj(&bob, &home, &["log", "--color=never", "-r", "@"]);
+    assert!(
+        String::from_utf8_lossy(&jj_log_badge.stdout).contains("[bolt] "),
+        "3-line template-alias must render [bolt] badge on +blake3- bookmark: {}",
+        String::from_utf8_lossy(&jj_log_badge.stdout)
+    );
+    let rm_out = run_jj_bolt_raw(&bob, &home, &["release-meta", "@", "--format", "all"]);
+    assert!(rm_out.status.success());
+    let rm_s = String::from_utf8_lossy(&rm_out.stdout);
+    assert!(rm_s.contains("dev.servil.blake3.git-commit="));
+    assert!(rm_s.contains("[package.metadata.bolt]"));
+    assert!(rm_s.contains("[tool.bolt]"));
+
+    let bolt_log = run_jj_bolt_raw(&bob, &home, &["log", "-r", "main@origin | @"]);
+    assert!(bolt_log.status.success(), "jj-bolt log failed: {}", String::from_utf8_lossy(&bolt_log.stderr));
+    let bl_s = String::from_utf8_lossy(&bolt_log.stdout);
+    assert!(bl_s.contains("[bolt ]"), "expected [bolt ] badge for main@origin in jj-bolt log:\n{bl_s}");
+    assert!(bl_s.contains("[plain]"), "expected [plain] badge for unpushed @ in jj-bolt log:\n{bl_s}");
+
+    let _ = fs::remove_dir_all(&root);
+}

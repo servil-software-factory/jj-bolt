@@ -20,10 +20,10 @@ Run once:
 
 ```sh
 cargo install --git https://github.com/servil-software-factory/jj-bolt --locked
-jj-bolt enable
+jj-bolt enable --with-template
 ```
 
-`jj-bolt enable` sets two entries in your `jj` config (`~/.config/jj/config.toml`, or pass `--repo` for one repository):
+`jj-bolt enable` sets two entries in your `jj` config (`~/.config/jj/config.toml`, or pass `--repo` for one repository), and `--with-template` adds the recommended 3-line `bolt_badge` log template so `+blake3-` pinned refs and `Bolt-*` trailers show `[bolt]` natively in `jj log`, `jjui`, and `lazyjj`:
 
 ```toml
 [git]
@@ -31,6 +31,12 @@ executable-path = "jj-bolt-git"
 
 [aliases]
 bolt = ["util", "exec", "--", "jj-bolt"]
+
+[template-aliases]
+'bolt_badge(c)' = 'if(c.tags().any(|t| t.name().contains("+blake3-")) || c.bookmarks().any(|b| b.name().contains("+blake3-")) || c.remote_bookmarks().any(|b| b.name().contains("+blake3-")) || c.trailers().any(|t| t.key().starts_with("Bolt-")), label("bookmark", "[bolt] "))'
+
+[templates]
+log = 'bolt_badge(self) ++ builtin_log_compact(self)'
 ```
 
 From then on, keep typing plain `jj`:
@@ -43,15 +49,26 @@ From then on, keep typing plain `jj`:
 Once enabled, you can invoke `jj-bolt` directly or via `jj bolt ...`:
 
 ```sh
-jj-bolt enable [--user | --repo]              # configure jj (default: --user)
-jj-bolt disable [--user | --repo]             # restore prior git.executable-path & remove alias
-jj bolt fsck                                  # verify BLAKE3 chains across all refs in jj's Git store
-jj bolt id [<rev>]                            # print verified canonical 64-hex BLAKE3 ID (default: @)
+jj-bolt enable [--user | --repo] [--with-template]  # configure jj (default: --user)
+jj-bolt disable [--user | --repo]                   # restore prior git.executable-path & clean managed config
+jj bolt fsck                                        # verify BLAKE3 chains across all refs in jj's Git store
+jj bolt log [-r <revset>]                           # verify invisible bolt-tree headers & print short BLAKE3 IDs
+jj bolt id [<rev>]                                  # print verified canonical 64-hex BLAKE3 ID (default: @)
 jj bolt check [<rev>] [--expect <64-hex>] [--no-shallow]
-jj bolt coverage [--verbose]                  # summarize ref tips carrying BLAKE3 headers
+jj bolt coverage [--verbose]                        # summarize ref tips carrying BLAKE3 headers
 jj bolt policy --missing ignore|warn|error [--local | --global]
 jj bolt version
+
+# Cross-boundary smuggling (see BOUNDARIES.md for full workflows & honest downsides):
+jj bolt forge-comment [<rev>]                       # invisible `<!-- bolt:v1 ... -->` Markdown comment for PRs
+jj bolt verify-forge-comment [<rev>] [--tree-only]  # verify PR comment (use --tree-only for Squash & Merge!)
+jj bolt patch-headers [<rev>]                       # RFC 5322 `X-Bolt-*` email headers for format-patch / git am
+jj bolt verify-patch-headers [<rev>] [--tree-only]  # verify `X-Bolt-*` patch headers from stdin
+jj bolt tag-name <tag> [<rev>]                      # `<tag>+blake3-<64-hex>` digest-bound tag / SemVer metadata
+jj bolt release-meta [<rev>] [--format all|oci|intoto|cargo|pyproject|json]
 ```
+
+See **[BOUNDARIES.md](BOUNDARIES.md)** for full recipes covering `jj` TUIs (`jjui`/`lazyjj`), GitHub/GitLab Squash & Merge PRs, RFC 5322 email patches, digest-bound tags, OCI containers, in-toto/SLSA `DigestSet`s, Cargo `[package.metadata.bolt]`, and Python `[tool.bolt]`.
 
 ## Honest limits & caveats
 

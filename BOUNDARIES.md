@@ -1,0 +1,111 @@
+# Smuggling BLAKE3 Across Tool Boundaries
+
+`bolt-tree`, `bolt-parent`, and `bolt-gitlink` commit headers protect Git objects directly across `jj-bolt` and `git-bolt`. However, commits routinely cross boundaries where raw Git commit headers are stripped or invisible: GitHub/GitLab **Squash & Merge** PRs, RFC 5322 email patches, `jj` TUIs, container registries, SBOM/SLSA attestations, and package managers.
+
+`jj-bolt` provides first-class, fail-closed commands for every one of these boundaries — each verified through `verify_commit_chain` so an unverified or tampered commit is never stamped.
+
+---
+
+## 1. Jujutsu log, `jjui`, `lazyjj`, and TUIs (`template-aliases` + `jj bolt log`)
+
+### Recommended 3-line `jj` `template-aliases` config
+
+Install automatically with `jj-bolt enable --with-template`, or add to `~/.config/jj/config.toml`:
+
+```toml
+[template-aliases]
+'bolt_badge(c)' = 'if(c.tags().any(|t| t.name().contains("+blake3-")) || c.bookmarks().any(|b| b.name().contains("+blake3-")) || c.remote_bookmarks().any(|b| b.name().contains("+blake3-")) || c.trailers().any(|t| t.key().starts_with("Bolt-")), label("bookmark", "[bolt] "))'
+
+[templates]
+log = 'bolt_badge(self) ++ builtin_log_compact(self)'
+```
+
+This works natively in `jj log`, `jjui`, `lazyjj`, and any TUI that renders `jj` log templates, highlighting `+blake3-`-pinned bookmarks/tags and `Bolt-*` trailers with zero warnings.
+
+### Honest limit & `jj bolt log`
+
+`jj`'s template language (`v0.47.1`) exposes `.tags()`, `.bookmarks()`, `.remote_bookmarks()`, and `.trailers()`, **not** raw extra Git commit headers (`bolt-tree`). To inspect and cryptographically verify the invisible `bolt-tree`/`bolt-parent` headers across your graph, run:
+
+```sh
+jj bolt log [-r <revset>]
+```
+
+Output shows `[bolt ]` (verified carrying), `[plain]` (no headers), or `[FAIL ]` (tampered — exits non-zero) alongside each commit's `change_id`, SHA-1 prefix, and verified short BLAKE3 commit ID (`b3:...`).
+
+---
+
+## 2. Web forges & Squash-Merge PRs (`<!-- bolt:v1 ... -->`)
+
+GitHub's **"Squash and merge"** button creates a brand-new commit on the server and **strips custom `bolt-*` headers** from the PR's commits. However, the squashed commit's **tree** is identical to the PR tip's tree.
+
+Append an invisible Markdown HTML comment to your PR description:
+
+```sh
+jj bolt forge-comment @-
+# <!-- bolt:v1 commit=<64-hex> tree=<64-hex> parents=<64-hex,...|none> -->
+```
+
+Verify the PR tip (full commit + tree + parents) or the resulting GitHub Squash & Merge commit (`--tree-only`):
+
+```sh
+gh pr view 123 --json body --jq .body | jj bolt verify-forge-comment main --tree-only
+```
+
+### Honest downsides of invisible web-forge comments
+1. **Editable by anyone with PR edit rights** (or a compromised forge): an unsigned HTML comment inside a PR body is only as trustworthy as the forge account/audit log unless mirrored externally or bound by a signed commit/release tag.
+2. **Stale after force-pushes:** if you push a new commit to the PR without updating the HTML comment, `verify-forge-comment` will (correctly!) fail closed until refreshed.
+3. **Hidden from human reviewers:** invisible Markdown comments don't clutter the PR, which also means humans don't notice if the comment was omitted or stripped unless CI checks for it.
+4. **Visible in raw Markdown / notification emails / edit history:** anyone editing the PR description sees the raw `<!-- bolt:v1 ... -->` line.
+
+---
+
+## 3. Email patches & mailing lists (`RFC 5322 X-Bolt-*`)
+
+`git format-patch` strips custom Git commit headers. Emit standard RFC 5322 `X-Bolt-*` headers (silently ignored by `git am` and mail clients, preserved by mailing-list archives such as `lore.kernel.org`):
+
+```sh
+jj bolt patch-headers @-
+# X-Bolt-Version: 1
+# X-Bolt-Commit: blake3 <64-hex>
+# X-Bolt-Tree: blake3 <64-hex>
+# X-Bolt-Parent: blake3 <64-hex>
+```
+
+Verify an emailed patch against the exact commit or against a rebased/applied `git am` commit (`--tree-only`):
+
+```sh
+jj bolt verify-patch-headers main < 0001-fix.patch
+jj bolt verify-patch-headers main --tree-only < 0001-fix.patch
+```
+
+The parser stops strictly at the first blank header-body separator line so patch body text cannot spoof `X-Bolt-*` headers.
+
+---
+
+## 4. Releases, packages, attestations, & containers
+
+### Digest-bound release tags (`<tag>+blake3-<64-hex>`)
+
+Valid Git tag AND valid SemVer build metadata — enforced automatically on `jj git fetch`, `git fetch`, `check`, and `fsck` regardless of `bolt.missing`:
+
+```sh
+TAG=$(jj bolt tag-name v1.0.0 main)
+git tag -a "$TAG" -m "Release v1.0.0"
+```
+
+### OCI containers, in-toto/SLSA, Cargo, & Python (`jj bolt release-meta`)
+
+Emit verified, ready-to-use metadata snippets for all four downstream artifact formats:
+
+```sh
+jj bolt release-meta main --format all        # prints all four below
+jj bolt release-meta main --format oci        # docker/podman --annotation dev.servil.blake3.*
+jj bolt release-meta main --format intoto     # in-toto / SLSA DigestSet JSON ("blake3": "...")
+jj bolt release-meta main --format cargo      # Cargo.toml [package.metadata.bolt] (preserved in .crate!)
+jj bolt release-meta main --format pyproject  # pyproject.toml [tool.bolt] (PEP 518 reserved!)
+```
+
+- **OCI / Docker / Podman:** `dev.servil.blake3.git-commit` and `dev.servil.blake3.git-tree` annotations are preserved verbatim by Docker Hub, GHCR, ECR, `docker`, `podman`, `containerd`, and Kubernetes, and silently ignored by stock clients.
+- **in-toto / SLSA / Sigstore DSSE:** `DigestSet` officially permits arbitrary algorithm keys (`"blake3"` alongside `"sha1"`/`"sha256"`) and unmodified verifiers ignore extra keys.
+- **Cargo (`[package.metadata.bolt]`):** explicitly reserved by Cargo, preserved verbatim inside published `.crate` tarballs on crates.io, zero warnings.
+- **Python (`[tool.bolt]`):** explicitly reserved by PEP 518 in `pyproject.toml`, zero `pip`/`uv` warnings.
