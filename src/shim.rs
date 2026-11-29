@@ -1,0 +1,711 @@
+//! `jj-bolt-git` — transparent `git.executable-path` shim for Jujutsu (`jj`).
+//!
+//! Configured with one line in `~/.config/jj/config.toml`:
+//! ```toml
+//! [git]
+//! executable-path = "jj-bolt-git"
+//! ```
+//! Works on any Git version (no Git 2.56 native config hooks required) and on
+//! both colocated and non-colocated `jj` repositories:
+//! - On `fetch` (including `jj git clone`): verifies every fetched ref's BLAKE3
+//!   chain via `git-bolt` before returning to `jj`; rolls back every updated
+//!   staging ref atomically if verification fails.
+//! - On `push`: deterministically stamps unsigned unpushed commits in
+//!   topological order using `git-bolt`'s exact `SPEC.md` format (preserving
+//!   `change-id`, skipping `gpgsig`-signed and remote commits), translates
+//!   `--force-with-lease` for back-to-back pushes, and rewrites porcelain output
+//!   so `jj` stays completely consistent.
+
+use crate::state::BoltState;
+use git_bolt::canonical::{ContextKeys, has_gpgsig_header, sanitize_for_tty, split_header_body};
+use git_bolt::chain::{ChainErrorKind, CommitClass, add_blake3_headers_to_commit, parse_commit, peel_to_commit, verify_commit_chain};
+use git_bolt::git::{GitRepo, ObjKind, Oid, ZERO_OID};
+use git_bolt::hex::{decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::env;
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// Missing-header enforcement mode from Git's `bolt.missing` config key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MissingPolicy {
+    Ignore,
+    Warn,
+    Error,
+}
+
+impl MissingPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Ignore => "ignore",
+            Self::Warn => "warn",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Read and strictly validate `bolt.missing` (`ignore` | `warn` | `error`, default `ignore`).
+pub fn load_missing_policy(repo: &GitRepo) -> Result<MissingPolicy, String> {
+    let raw = repo.config_get_checked("bolt.missing")?.unwrap_or_else(|| "ignore".into());
+    match raw.as_str() {
+        "ignore" => Ok(MissingPolicy::Ignore),
+        "warn" => Ok(MissingPolicy::Warn),
+        "error" => Ok(MissingPolicy::Error),
+        other => Err(format!("invalid bolt.missing config {other:?}")),
+    }
+}
+
+/// Resolve the underlying real `git` executable without recursing into `jj-bolt-git`.
+pub fn resolve_real_git() -> Result<PathBuf, String> {
+    if let Ok(explicit) = env::var("JJ_BOLT_REAL_GIT")
+        && !explicit.is_empty()
+    {
+        return Ok(PathBuf::from(explicit));
+    }
+    let self_canon = env::current_exe().ok().and_then(|p| p.canonicalize().ok());
+    if let Some(paths) = env::var_os("PATH") {
+        for dir in env::split_paths(&paths) {
+            let cand = dir.join("git");
+            if !cand.is_file() {
+                continue;
+            }
+            if let (Some(sc), Ok(cc)) = (&self_canon, cand.canonicalize())
+                && &cc == sc
+            {
+                continue;
+            }
+            return Ok(cand);
+        }
+    }
+    Err("jj-bolt-git: could not find real `git` on PATH (set JJ_BOLT_REAL_GIT to override)".into())
+}
+
+/// Parsed global Git flags and subcommand position.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GitInvocation {
+    pub git_dir: Option<PathBuf>,
+    pub chdir: Option<PathBuf>,
+    pub subcmd: Option<String>,
+    pub subcmd_idx: Option<usize>,
+}
+
+/// Parse Git's top-level options before the subcommand.
+pub fn parse_git_invocation(args: &[OsString]) -> GitInvocation {
+    let mut git_dir: Option<PathBuf> = None;
+    let mut chdir: Option<PathBuf> = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let Some(s) = args[i].to_str() else {
+            return GitInvocation { git_dir, chdir, subcmd: None, subcmd_idx: None };
+        };
+        if s == "--" {
+            return GitInvocation { git_dir, chdir, subcmd: None, subcmd_idx: None };
+        }
+        if !s.starts_with('-') {
+            return GitInvocation { git_dir, chdir, subcmd: Some(s.to_owned()), subcmd_idx: Some(i) };
+        }
+        match s {
+            "--git-dir" => {
+                if let Some(v) = args.get(i + 1) {
+                    git_dir = Some(PathBuf::from(v));
+                    i += 2;
+                    continue;
+                }
+            }
+            "-C" => {
+                if let Some(v) = args.get(i + 1) {
+                    let p = PathBuf::from(v);
+                    chdir = Some(match chdir {
+                        Some(prev) if p.is_relative() => prev.join(p),
+                        _ => p,
+                    });
+                    i += 2;
+                    continue;
+                }
+            }
+            "-c" | "--work-tree" | "--namespace" | "--super-prefix" | "--config-env" | "--exec-path" | "--list-cmds" => {
+                i += 2;
+                continue;
+            }
+            _ => {
+                if let Some(v) = s.strip_prefix("--git-dir=") {
+                    git_dir = Some(PathBuf::from(v));
+                }
+            }
+        }
+        i += 1;
+    }
+    GitInvocation { git_dir, chdir, subcmd: None, subcmd_idx: None }
+}
+
+/// One parsed line from `git fetch --porcelain`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchPorcelainUpdate {
+    pub flag: char,
+    pub old_oid: Oid,
+    pub new_oid: Oid,
+    pub dst_ref: String,
+}
+
+/// Parse `git fetch --porcelain` lines (`<flag> <old40> <new40> <refname>`).
+pub fn parse_fetch_porcelain(stdout: &[u8]) -> Vec<FetchPorcelainUpdate> {
+    let Ok(text) = std::str::from_utf8(stdout) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let mut chars = line.chars();
+        let Some(flag) = chars.next() else {
+            continue;
+        };
+        let rest = chars.as_str();
+        let Some(rest) = rest.strip_prefix(' ') else {
+            continue;
+        };
+        let Some((old_s, rest)) = rest.split_once(' ') else {
+            continue;
+        };
+        let Some((new_s, dst_ref)) = rest.split_once(' ') else {
+            continue;
+        };
+        let Ok(old_oid) = decode_lower_hex::<20>(old_s) else {
+            continue;
+        };
+        let Ok(new_oid) = decode_lower_hex::<20>(new_s) else {
+            continue;
+        };
+        if dst_ref.is_empty() {
+            continue;
+        }
+        out.push(FetchPorcelainUpdate { flag, old_oid, new_oid, dst_ref: dst_ref.to_owned() });
+    }
+    out
+}
+
+/// Run the `jj-bolt-git` shim with raw process arguments (excluding `argv[0]`).
+pub fn run_shim(args: &[OsString]) -> i32 {
+    let real_git = match resolve_real_git() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return 1;
+        }
+    };
+
+    if env::var("JJ_BOLT_SKIP_HOOK").as_deref() == Ok("1") {
+        return passthrough(&real_git, args);
+    }
+
+    let inv = parse_git_invocation(args);
+    match inv.subcmd.as_deref() {
+        Some("fetch") => match handle_fetch(&real_git, args, &inv) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("jj-bolt: error: {e}");
+                1
+            }
+        },
+        Some("push") => match handle_push(&real_git, args, &inv) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("jj-bolt: error: {e}");
+                1
+            }
+        },
+        _ => passthrough(&real_git, args),
+    }
+}
+
+fn passthrough(real_git: &Path, args: &[OsString]) -> i32 {
+    match Command::new(real_git).args(args).status() {
+        Ok(st) => st.code().unwrap_or(1),
+        Err(e) => {
+            eprintln!("jj-bolt-git: failed to run {}: {e}", real_git.display());
+            1
+        }
+    }
+}
+
+fn resolve_target_dir(inv: &GitInvocation) -> Option<PathBuf> {
+    if let Some(gd) = &inv.git_dir {
+        return Some(if gd.is_relative() {
+            match &inv.chdir {
+                Some(c) => c.join(gd),
+                None => gd.clone(),
+            }
+        } else {
+            gd.clone()
+        });
+    }
+    if let Some(env_gd) = env::var_os("GIT_DIR")
+        && !env_gd.is_empty()
+    {
+        return Some(PathBuf::from(env_gd));
+    }
+    inv.chdir.clone()
+}
+
+fn is_sha1_repo(real_git: &Path, target_dir: Option<&Path>) -> bool {
+    let mut cmd = Command::new(real_git);
+    if let Some(d) = target_dir {
+        cmd.arg("-C").arg(d);
+    }
+    cmd.args(["rev-parse", "--show-object-format"]);
+    match cmd.output() {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim() == "sha1",
+        _ => false,
+    }
+}
+
+/// Verify fetched refs on `jj git fetch` / `jj git clone`; atomically roll back on mismatch.
+fn handle_fetch(real_git: &Path, args: &[OsString], inv: &GitInvocation) -> Result<i32, String> {
+    let has_porcelain = args.iter().any(|a| a == "--porcelain");
+    let has_dry_run = args.iter().any(|a| a == "--dry-run" || a == "-n");
+    if !has_porcelain || has_dry_run {
+        return Ok(passthrough(real_git, args));
+    }
+
+    let out = Command::new(real_git)
+        .args(args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|e| format!("failed to run {}: {e}", real_git.display()))?;
+
+    let code = out.status.code().unwrap_or(1);
+    if !out.status.success() {
+        let _ = io::stdout().write_all(&out.stdout);
+        return Ok(code);
+    }
+
+    let updates = parse_fetch_porcelain(&out.stdout);
+    let updated_refs: Vec<&FetchPorcelainUpdate> = updates.iter().filter(|u| matches!(u.flag, ' ' | '+' | '*' | 't') && u.new_oid != ZERO_OID).collect();
+
+    if updated_refs.is_empty() {
+        let _ = io::stdout().write_all(&out.stdout);
+        return Ok(0);
+    }
+
+    let target_dir = resolve_target_dir(inv);
+    // Stand aside cleanly for non-SHA-1 (e.g., SHA-256) repos.
+    if !is_sha1_repo(real_git, target_dir.as_deref()) {
+        let _ = io::stdout().write_all(&out.stdout);
+        return Ok(0);
+    }
+
+    let mut repo = GitRepo::open(target_dir.as_deref())?;
+    let ctx = ContextKeys::new();
+    let missing_policy = load_missing_policy(&repo)?;
+
+    let mut warnings: Vec<String> = Vec::new();
+    let mut failure: Option<String> = None;
+
+    for u in &updated_refs {
+        if let Err(msg) = verify_fetched_ref(&mut repo, &ctx, u, &missing_policy, &mut warnings) {
+            failure = Some(msg);
+            break;
+        }
+    }
+
+    if let Some(err_msg) = failure {
+        // Atomically roll back every updated ref before returning failure to `jj`
+        // so no tampered commit enters `jj`'s operation log or working copy.
+        rollback_fetched_refs(real_git, &repo.git_dir, &updated_refs);
+        return Err(err_msg);
+    }
+
+    for w in warnings {
+        eprintln!("jj-bolt: warning: {w}");
+    }
+    let _ = io::stdout().write_all(&out.stdout);
+    Ok(0)
+}
+
+fn verify_fetched_ref(
+    repo: &mut GitRepo,
+    ctx: &ContextKeys,
+    u: &FetchPorcelainUpdate,
+    missing_policy: &MissingPolicy,
+    warnings: &mut Vec<String>,
+) -> Result<(), String> {
+    let pin = extract_blake3_pin_from_refname(&u.dst_ref)?;
+    let commit_oid = match peel_to_commit(repo, &u.new_oid) {
+        Ok(c) => c,
+        Err(e) if e.kind == ChainErrorKind::NotACommit => {
+            if pin.is_some() {
+                return Err(format!("ref {} pins a BLAKE3 commit digest but target is not a commit", sanitize_for_tty(&u.dst_ref)));
+            }
+            return Ok(());
+        }
+        Err(e) => return Err(format!("ref {}: {}", sanitize_for_tty(&u.dst_ref), e.message)),
+    };
+
+    let rep =
+        verify_commit_chain(repo, ctx, &commit_oid, pin.as_ref(), true, false).map_err(|e| format!("ref {}: {}", sanitize_for_tty(&u.dst_ref), e.message))?;
+
+    if !rep.tip_carries_lines && pin.is_none() {
+        match missing_policy {
+            MissingPolicy::Ignore => {}
+            MissingPolicy::Warn => {
+                warnings.push(format!("ref {} has no BLAKE3 bolt headers", sanitize_for_tty(&u.dst_ref)));
+            }
+            MissingPolicy::Error => {
+                return Err(format!("ref {} has no BLAKE3 bolt headers (bolt.missing=error)", sanitize_for_tty(&u.dst_ref)));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn rollback_fetched_refs(real_git: &Path, git_dir: &Path, updated: &[&FetchPorcelainUpdate]) {
+    let mut script = String::new();
+    for u in updated {
+        if u.old_oid == ZERO_OID {
+            script.push_str(&format!("delete {} {}\n", u.dst_ref, to_hex(&u.new_oid)));
+        } else {
+            script.push_str(&format!("update {} {} {}\n", u.dst_ref, to_hex(&u.old_oid), to_hex(&u.new_oid)));
+        }
+    }
+    if let Ok(mut child) = Command::new(real_git)
+        .arg("--git-dir")
+        .arg(git_dir)
+        .args(["update-ref", "--stdin"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(script.as_bytes());
+        }
+        let _ = child.wait();
+    }
+}
+
+/// Rewrite parent OID lines in raw commit bytes according to `commits_map`,
+/// returning `Some(new_bytes)` iff at least one parent changed.
+fn reparent_raw_commit(raw: &[u8], commits_map: &BTreeMap<Oid, Oid>) -> Option<Vec<u8>> {
+    let (header_bytes, body_opt) = split_header_body(raw);
+    let mut changed = false;
+    let mut new_lines: Vec<Vec<u8>> = Vec::new();
+    for line in header_bytes.split(|&b| b == b'\n') {
+        if let Some(hex_bytes) = line.strip_prefix(b"parent ")
+            && let Ok(hex_str) = std::str::from_utf8(hex_bytes)
+            && let Ok(p_oid) = decode_lower_hex::<20>(hex_str)
+            && let Some(mapped) = commits_map.get(&p_oid)
+        {
+            new_lines.push(format!("parent {}", to_hex(mapped)).into_bytes());
+            changed = true;
+            continue;
+        }
+        new_lines.push(line.to_vec());
+    }
+    if !changed {
+        return None;
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    for (idx, l) in new_lines.iter().enumerate() {
+        if idx > 0 {
+            out.push(b'\n');
+        }
+        out.extend_from_slice(l);
+    }
+    if let Some(body) = body_opt {
+        out.extend_from_slice(b"\n\n");
+        out.extend_from_slice(body);
+    }
+    Some(out)
+}
+
+/// Parse `<40-hex>:<refs/...>` refspec token.
+fn parse_oid_refspec(s: &str) -> Option<(Oid, &str)> {
+    let (lhs, rhs) = s.split_once(':')?;
+    if !rhs.starts_with("refs/") {
+        return None;
+    }
+    let oid = decode_lower_hex::<20>(lhs).ok()?;
+    if oid == ZERO_OID {
+        return None;
+    }
+    Some((oid, rhs))
+}
+
+/// Parse `--force-with-lease=<dst_ref>:<40-hex>` token.
+fn parse_lease_arg(s: &str) -> Option<(&str, Oid)> {
+    let rest = s.strip_prefix("--force-with-lease=")?;
+    let (dst_ref, hex_oid) = rest.split_once(':')?;
+    let oid = decode_lower_hex::<20>(hex_oid).ok()?;
+    Some((dst_ref, oid))
+}
+
+/// Find the remote name passed to `git push` (first positional arg after `push` flags / `--`).
+fn extract_push_remote(push_args: &[OsString]) -> Option<String> {
+    let mut i = 0usize;
+    let mut after_dd = false;
+    while i < push_args.len() {
+        let s = push_args[i].to_str()?;
+        if !after_dd {
+            if s == "--" {
+                after_dd = true;
+                i += 1;
+                continue;
+            }
+            if matches!(s, "--repo" | "--receive-pack" | "--exec" | "-o" | "--push-option" | "--signed" | "--force-with-lease") {
+                i += 2;
+                continue;
+            }
+            if s.starts_with('-') {
+                i += 1;
+                continue;
+            }
+        }
+        return Some(s.to_owned());
+    }
+    None
+}
+
+/// List commits in topological order (oldest first) reachable from `tip` that
+/// are not yet on any remote-tracking ref, tag, or excluded base commit.
+fn list_unpushed_commits(real_git: &Path, git_dir: &Path, tip: &Oid, extra_excludes: &[Oid]) -> Result<Vec<Oid>, String> {
+    let mut cmd = Command::new(real_git);
+    cmd.arg("--git-dir").arg(git_dir).arg("--no-replace-objects").env("GIT_NO_REPLACE_OBJECTS", "1").args([
+        "rev-list",
+        "--reverse",
+        "--topo-order",
+        &to_hex(tip),
+        "--not",
+        "--glob=refs/remotes/*",
+        "--glob=refs/jj/remote-bookmarks/*",
+        "--glob=refs/tags/*",
+        "--glob=refs/jj/remote-tags/*",
+    ]);
+    for ex in extra_excludes {
+        if *ex != ZERO_OID {
+            cmd.arg(to_hex(ex));
+        }
+    }
+    let out = cmd.output().map_err(|e| format!("failed to run git rev-list: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("git rev-list failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+    }
+    let text = String::from_utf8(out.stdout).map_err(|_| "non-UTF-8 git rev-list output".to_string())?;
+    let mut commits = Vec::new();
+    for line in text.lines() {
+        let s = line.trim();
+        if s.is_empty() {
+            continue;
+        }
+        commits.push(decode_lower_hex::<20>(s)?);
+    }
+    Ok(commits)
+}
+
+/// Stamp unsigned unpushed commits on `jj git push` and translate `--force-with-lease`.
+fn handle_push(real_git: &Path, args: &[OsString], inv: &GitInvocation) -> Result<i32, String> {
+    let Some(sub_idx) = inv.subcmd_idx else {
+        return Ok(passthrough(real_git, args));
+    };
+    let push_args = &args[sub_idx + 1..];
+    if push_args.iter().any(|a| a == "--dry-run" || a == "-n") {
+        return Ok(passthrough(real_git, args));
+    }
+
+    let target_dir = resolve_target_dir(inv);
+    if !is_sha1_repo(real_git, target_dir.as_deref()) {
+        return Ok(passthrough(real_git, args));
+    }
+
+    let mut repo = GitRepo::open(target_dir.as_deref())?;
+    let remote = extract_push_remote(push_args).unwrap_or_else(|| "origin".to_owned());
+
+    // Collect explicit refspecs and lease bases.
+    let mut leases_by_ref: HashMap<String, Oid> = HashMap::new();
+    let mut has_oid_refspecs = false;
+    for a in push_args {
+        if let Some(s) = a.to_str() {
+            if let Some((dst_ref, oid)) = parse_lease_arg(s) {
+                leases_by_ref.insert(dst_ref.to_owned(), oid);
+            } else if parse_oid_refspec(s).is_some() {
+                has_oid_refspecs = true;
+            }
+        }
+    }
+    if !has_oid_refspecs {
+        return Ok(passthrough(real_git, args));
+    }
+
+    let mut state = BoltState::load(&repo.git_dir)?;
+    // Track per-ref `(orig_tip, stamped_tip)` for porcelain rewriting & lease recording.
+    let mut pushed_refs: HashMap<String, (Oid, Oid)> = HashMap::new();
+    let mut new_args: Vec<OsString> = Vec::with_capacity(args.len());
+    new_args.extend_from_slice(&args[..=sub_idx]);
+
+    for a in push_args {
+        if let Some(s) = a.to_str() {
+            if let Some((dst_ref, lease_oid)) = parse_lease_arg(s) {
+                if let Some(mapped_lease) = state.translate_lease(&remote, dst_ref, &lease_oid) {
+                    new_args.push(OsString::from(format!("--force-with-lease={dst_ref}:{}", to_hex(&mapped_lease))));
+                    continue;
+                }
+            } else if let Some((tip_oid, dst_ref)) = parse_oid_refspec(s) {
+                let mut excludes = Vec::new();
+                if let Some(l_oid) = leases_by_ref.get(dst_ref) {
+                    excludes.push(*l_oid);
+                    if let Some(mapped) = state.translate_lease(&remote, dst_ref, l_oid) {
+                        excludes.push(mapped);
+                    }
+                }
+                let chain = list_unpushed_commits(real_git, &repo.git_dir, &tip_oid, &excludes)?;
+                for orig_oid in chain {
+                    if state.commits.contains_key(&orig_oid) {
+                        continue;
+                    }
+                    let (kind, raw) = repo.read_object(&orig_oid).map_err(|e| e.message)?;
+                    if kind != ObjKind::Commit {
+                        continue;
+                    }
+                    // Never alter GPG/SSH/X.509-signed commits.
+                    if has_gpgsig_header(&raw) {
+                        continue;
+                    }
+                    let parsed = parse_commit(raw.clone()).map_err(|e| e.message)?;
+                    let reparented = reparent_raw_commit(&raw, &state.commits);
+                    // Already carrying with unchanged parents: keep as-is!
+                    if matches!(parsed.class, CommitClass::Carrying { .. }) && reparented.is_none() {
+                        continue;
+                    }
+                    let target_oid = if let Some(rep_bytes) = reparented { repo.hash_object_write(ObjKind::Commit, &rep_bytes)? } else { orig_oid };
+                    let stamped_oid = add_blake3_headers_to_commit(&mut repo, &target_oid)?;
+                    if stamped_oid != orig_oid {
+                        state.commits.insert(orig_oid, stamped_oid);
+                    }
+                }
+                let final_tip = state.commits.get(&tip_oid).copied().unwrap_or(tip_oid);
+                pushed_refs.insert(dst_ref.to_owned(), (tip_oid, final_tip));
+                new_args.push(OsString::from(format!("{}:{dst_ref}", to_hex(&final_tip))));
+                continue;
+            }
+        }
+        new_args.push(a.clone());
+    }
+
+    let out = Command::new(real_git)
+        .args(&new_args)
+        .stdin(Stdio::inherit())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .output()
+        .map_err(|e| format!("failed to run {}: {e}", real_git.display()))?;
+
+    let code = out.status.code().unwrap_or(1);
+
+    // Parse porcelain output: record leases ONLY for refs that succeeded, and rewrite
+    // `<stamped>:<dst_ref>` back to `<orig>:<dst_ref>` so `jj` matches its own refspecs.
+    let (rewritten_stdout, succeeded_refs) = process_push_porcelain(&out.stdout, &pushed_refs);
+    if !succeeded_refs.is_empty() {
+        for dst_ref in succeeded_refs {
+            if let Some(&(orig_tip, stamped_tip)) = pushed_refs.get(&dst_ref)
+                && stamped_tip != orig_tip
+            {
+                state.leases.insert((remote.clone(), dst_ref), (orig_tip, stamped_tip));
+            }
+        }
+        state.save(&repo.git_dir)?;
+    }
+
+    let _ = io::stdout().write_all(&rewritten_stdout);
+    Ok(code)
+}
+
+/// Process `git push --porcelain` output: identify succeeded destination refs and
+/// rewrite `<stamped>:<dst_ref>` back to `<orig>:<dst_ref>` for `jj`.
+pub fn process_push_porcelain(stdout: &[u8], pushed_refs: &HashMap<String, (Oid, Oid)>) -> (Vec<u8>, HashSet<String>) {
+    let Ok(text) = std::str::from_utf8(stdout) else {
+        return (stdout.to_vec(), HashSet::new());
+    };
+    let mut succeeded = HashSet::new();
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let trimmed_nl = line.strip_suffix('\n').unwrap_or(line);
+        let has_nl = line.ends_with('\n');
+        let mut rewritten: Option<String> = None;
+        if let Some((flag_s, rest)) = trimmed_nl.split_once('\t')
+            && flag_s.len() == 1
+            && let Some((refspec, tail)) = rest.split_once('\t')
+            && let Some((src, dst)) = refspec.split_once(':')
+        {
+            let flag = flag_s.chars().next().unwrap_or('!');
+            if matches!(flag, ' ' | '+' | '*') {
+                succeeded.insert(dst.to_owned());
+            }
+            if let Some((orig, stamped)) = pushed_refs.get(dst)
+                && src == to_hex(stamped)
+            {
+                rewritten = Some(format!("{flag_s}\t{}:{dst}\t{tail}", to_hex(orig)));
+            }
+        }
+        if let Some(r) = rewritten {
+            out.push_str(&r);
+        } else {
+            out.push_str(trimmed_nl);
+        }
+        if has_nl {
+            out.push('\n');
+        }
+    }
+    (out.into_bytes(), succeeded)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_git_invocation_extracts_git_dir_and_subcmd() {
+        let args: Vec<OsString> =
+            ["-c", "core.fsmonitor=false", "--git-dir", "/tmp/repo/.git", "fetch", "--porcelain", "origin"].into_iter().map(OsString::from).collect();
+        let inv = parse_git_invocation(&args);
+        assert_eq!(inv.git_dir, Some(PathBuf::from("/tmp/repo/.git")));
+        assert_eq!(inv.subcmd.as_deref(), Some("fetch"));
+        assert_eq!(inv.subcmd_idx, Some(4));
+    }
+
+    #[test]
+    fn parse_fetch_porcelain_handles_new_ff_and_prune() {
+        let a = "11".repeat(20);
+        let b = "22".repeat(20);
+        let z = "00".repeat(20);
+        let sample = format!(
+            "* {z} {a} refs/jj/remote-bookmarks/origin/main\n  {a} {b} refs/jj/remote-bookmarks/origin/dev\n- {a} {z} refs/jj/remote-bookmarks/origin/old\n"
+        );
+        let parsed = parse_fetch_porcelain(sample.as_bytes());
+        assert_eq!(parsed.len(), 3);
+        assert_eq!(parsed[0].flag, '*');
+        assert_eq!(parsed[0].dst_ref, "refs/jj/remote-bookmarks/origin/main");
+        assert_eq!(parsed[1].flag, ' ');
+        assert_eq!(parsed[2].flag, '-');
+    }
+
+    #[test]
+    fn process_push_porcelain_rewrites_and_records_only_success() {
+        let orig = [0xaa; 20];
+        let stamped = [0xbb; 20];
+        let mut map = HashMap::new();
+        map.insert("refs/heads/main".to_owned(), (orig, stamped));
+        map.insert("refs/heads/rej".to_owned(), (orig, stamped));
+        let input = format!(
+            "To /tmp/up.git\n \t{}:refs/heads/main\t1111111..2222222\n!\t{}:refs/heads/rej\t[rejected] (stale info)\nDone\n",
+            to_hex(&stamped),
+            to_hex(&stamped)
+        );
+        let (out, ok) = process_push_porcelain(input.as_bytes(), &map);
+        let out_s = String::from_utf8(out).unwrap();
+        assert!(ok.contains("refs/heads/main"));
+        assert!(!ok.contains("refs/heads/rej"));
+        assert!(out_s.contains(&format!(" \t{}:refs/heads/main\t", to_hex(&orig))));
+        assert!(out_s.contains(&format!("!\t{}:refs/heads/rej\t", to_hex(&orig))));
+    }
+}

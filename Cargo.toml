@@ -1,0 +1,43 @@
+[package]
+name = "jj-bolt"
+version = "0.1.0"
+edition = "2024"
+description = "jj-bolt: transparent, zero-friction BLAKE3 integrity for Jujutsu (jj), wire-compatible with git-bolt (pre-1.0 experimental)"
+repository = "https://github.com/servil-software-factory/jj-bolt"
+license = "MIT OR Apache-2.0 OR TGPPL-1.0" # OR BOSL-1.0, see LICENSE-BOSL.txt
+readme = "README.md"
+
+[lib]
+name = "jj_bolt"
+path = "src/lib.rs"
+
+[[bin]]
+name = "jj-bolt"
+path = "src/bin/jj-bolt.rs"
+
+[[bin]]
+name = "jj-bolt-git"
+path = "src/bin/jj-bolt-git.rs"
+
+[dependencies]
+git-bolt = { git = "https://github.com/servil-software-factory/git-bolt.git", rev = "0c4df8294e2e029e012c3b86c48cddecddd29c0d" }
+
+[profile.test]
+opt-level = 3
+codegen-units = 16
+incremental = false
+debug = false
+debug-assertions = true
+overflow-checks = true
+
+[lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+unreachable_patterns = "deny"
+
+[lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "deny", priority = -1 }
+cast_possible_truncation = "deny"
+cast_sign_loss = "deny"
+cast_possible_wrap = "deny"

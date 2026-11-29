@@ -1,0 +1,22 @@
+# Quality
+
+> Status: pre-1.0 experimental, unsupported. No independent human security audit has occurred yet.
+
+Following the [Servil Software Factory Manual](https://github.com/servil-software-factory/.github/blob/main/manual/01-philosophy.md), every protection layer below is stated beside what remains outside it.
+
+## Dependencies and architecture
+
+`jj-bolt` contains zero duplicated cryptographic or canonicalization logic: it links directly to [`servil-software-factory/git-bolt`](https://github.com/servil-software-factory/git-bolt) (pinned by exact 40-character Git commit SHA) and `blake3-servil-core` (`=0.12.0`). It adds zero other third-party crates (no `serde`, no regex crate, no async runtime).
+
+- `unsafe_code = "forbid"`, `unused_must_use = "deny"`, `unreachable_patterns = "deny"`.
+- `clippy::correctness = "deny"`, `clippy::suspicious = "deny"`, `clippy::cast_possible_truncation = "deny"`, `clippy::cast_sign_loss = "deny"`, `clippy::cast_possible_wrap = "deny"`.
+- Atomic local state persistence (`<git-dir>/jj-bolt-state` via temp file + rename).
+
+## Verification layers & boundaries
+
+| Check | What it verifies | What remains outside it |
+|---|---|---|
+| `cargo test` / `cargo nextest run --locked` | Unit tests for porcelain parsing, lease translation, and state persistence; 4 end-to-end integration tests against real `jj` (colocated & non-colocated repos, `git-bolt` interop, back-to-back stacked pushes, zero-divergence fetch, tampered fetch/clone rollback, `bolt.missing = error`, `+blake3-` refname pins, `gpgsig` preservation, rejected-push lease safety). | Does not test Windows, SSH/HTTPS remote auth prompts, or concurrent `jj` processes writing `<git-dir>/jj-bolt-state` simultaneously. |
+| `tools/controls.py` | Planted-fault negative controls disabling fetch verification, fetch rollback, push stamping, and `id` verification one at a time, proving `cargo nextest run --locked` catches every single fault. | Covers four critical security invariants, not every branch. |
+| `tools/counts.py` | Enforces zero `unsafe` blocks, zero `debug_assert!`, zero `cast_possible_truncation` allows in `src/`. | Does not prevent `.unwrap()` panics on unexpected invariants. |
+| CI (`.github/workflows/ci.yml`) | Runs `rustfmt`, `clippy --all-targets -D warnings`, `rustdoc -D warnings`, `counts.py`, `cargo nextest run --locked`, and `controls.py` on both `ubuntu-24.04` (`x86_64`) and `macos-15` (`arm64`) against SHA-256-verified `jj v0.47.1` and `cargo-nextest`. | Pre-1.0 experimental; `git-bolt` dependency is currently pinned by Git commit SHA until `git-bolt` publishes to crates.io. |

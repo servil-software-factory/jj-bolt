@@ -1,0 +1,69 @@
+# jj-bolt
+
+**Transparent, zero-friction 256-bit BLAKE3 integrity for [Jujutsu (`jj`)](https://github.com/jj-vcs/jj) — 100% wire-compatible with [`git-bolt`](https://github.com/servil-software-factory/git-bolt), with zero Git upgrade required.**
+
+> **Status: pre-1.0 experimental, unsupported.** Written by AI agents under human direction at the [Servil Software Factory](https://github.com/servil-software-factory), with no independent human security audit yet. Header formats follow `git-bolt` 0.5.0 `SPEC.md` and may still change before `1.0`.
+
+## Why `jj-bolt`?
+
+Every Git-backed `jj` repository still relies on SHA-1 (SHA1DC) object IDs on the wire. `jj-bolt` weaves 256-bit BLAKE3 hashes (`bolt-tree`, `bolt-parent`, `bolt-gitlink`) into your Git commits at `jj git push` time and verifies them automatically on `jj git fetch` and `jj git clone` — with **near-zero friction**:
+
+- **Zero Git upgrade needed:** unlike `git-bolt` (which currently requires Git 2.56+ native `[hook]` config), `jj-bolt` plugs directly into Jujutsu's built-in `git.executable-path` setting and works out of the box on stock macOS Apple Git (2.54) and Ubuntu/Debian Git (2.53).
+- **Zero editing latency & zero stale headers:** `jj new`, `jj describe`, `jj squash`, `jj rebase`, and `jj split` run completely untouched (0 ms overhead). Commits are stamped only when you push them with plain `jj git push`, preserving `jj`'s `change-id` header verbatim.
+- **Zero divergence on fetch:** back-to-back `jj git push` commands translate `--force-with-lease` automatically, and on your next `jj git fetch`, `jj` smoothly evolves your local commits in place via matching `change-id` with zero divergence.
+- **100% wire-compatible with `git-bolt`:** `jj-bolt` links directly to `git-bolt`'s canonicalizer and verifier (`SPEC.md`). Commits pushed from `jj-bolt` verify seamlessly under `git-bolt`, and vice versa. Teammates using plain `git` or plain `jj` see ordinary commits, ordinary bookmarks/branches, and zero warnings.
+- **Works on both colocated and non-colocated `jj` repos.**
+
+## How it works
+
+Run once:
+
+```sh
+cargo install --git https://github.com/servil-software-factory/jj-bolt --locked
+jj-bolt enable
+```
+
+`jj-bolt enable` sets two entries in your `jj` config (`~/.config/jj/config.toml`, or pass `--repo` for one repository):
+
+```toml
+[git]
+executable-path = "jj-bolt-git"
+
+[aliases]
+bolt = ["util", "exec", "--", "jj-bolt"]
+```
+
+From then on, keep typing plain `jj`:
+
+1. **`jj git clone` / `jj git fetch`:** `jj-bolt-git` runs real `git fetch --porcelain`, verifies every updated remote bookmark and tag ref's BLAKE3 chain (enforcing `bolt.missing` and any `+blake3-<64-hex>` digest-bound refnames), and **atomically rolls back all updated staging refs** if any verification fails — aborting before `jj` imports a single tampered commit or writes a single file.
+2. **`jj git push`:** `jj-bolt-git` finds unpushed local commits (never touching already-published remote history or `gpgsig`-signed commits), stamps them in topological order with `bolt-tree` / `bolt-parent` / `bolt-gitlink` headers (preserving `change-id`), pushes the stamped commits, and records confirmed `(remote, ref)` leases so subsequent pushes work seamlessly even before your next `jj git fetch`.
+
+## Everyday commands
+
+Once enabled, you can invoke `jj-bolt` directly or via `jj bolt ...`:
+
+```sh
+jj-bolt enable [--user | --repo]              # configure jj (default: --user)
+jj-bolt disable [--user | --repo]             # restore prior git.executable-path & remove alias
+jj bolt fsck                                  # verify BLAKE3 chains across all refs in jj's Git store
+jj bolt id [<rev>]                            # print verified canonical 64-hex BLAKE3 ID (default: @)
+jj bolt check [<rev>] [--expect <64-hex>] [--no-shallow]
+jj bolt coverage [--verbose]                  # summarize ref tips carrying BLAKE3 headers
+jj bolt policy --missing ignore|warn|error [--local | --global]
+jj bolt version
+```
+
+## Honest limits & caveats
+
+Read these before relying on `jj-bolt`:
+
+- **Stamping happens on `jj git push`, not locally:** local unpushed commits in `jj` remain plain until pushed (avoiding overhead and stale headers while rewriting drafts).
+- **Commit SHA-1 changes on push:** because `bolt-*` headers are added on push, the pushed commit gets a new SHA-1 while keeping the same `jj` `change-id`. Your next `jj git fetch` automatically evolves your local commit(s) to the pushed SHA-1 with zero divergence. (Back-to-back pushes before fetching work transparently via local lease translation in `<git-dir>/jj-bolt-state`.)
+- **Signed commits (`gpgsig` / `gpgsig-sha256`):** left untouched so existing cryptographic signatures are never invalidated.
+- **Default `bolt.missing = ignore`:** catches tampering against any commit that retains `bolt-*` headers (including historical commits anchored by later carrying commits), but an attacker controlling a mirror can strip headers from a branch tip unless you opt into `jj bolt policy --missing error` or digest-bound `+blake3-<64-hex>` ref names.
+- **SHA-256 Git repos:** `jj-bolt-git` stands aside silently on non-SHA-1 Git repositories rather than breaking them.
+- **No independent human security audit yet** (see [QUALITY.md](QUALITY.md) and [SECURITY.md](SECURITY.md)).
+
+## License
+
+Dual-/multi-licensed under your choice of [MIT](LICENSE-MIT), [Apache-2.0](LICENSE-APACHE), [TGPPL-1.0](LICENSE-TGPPL), or [BOSL-1.0](LICENSE-BOSL.txt).
