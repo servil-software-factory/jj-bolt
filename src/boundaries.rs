@@ -56,6 +56,48 @@ pub fn format_forge_comment(p: &VerifiedProvenance) -> String {
     format!("<!-- bolt:v1 commit={} tree={} parents={} -->", to_hex(&p.commit_b3), to_hex(&p.tree_b3), parents)
 }
 
+/// Idempotently insert or replace the `<!-- bolt:v1 ... -->` comment in an existing
+/// Markdown PR body while leaving unrelated HTML comments untouched.
+/// Fails closed if the Markdown contains an unterminated HTML comment.
+pub fn upsert_forge_comment(markdown: &str, p: &VerifiedProvenance) -> Result<String, String> {
+    let replacement = format_forge_comment(p);
+    let mut out = String::with_capacity(markdown.len() + replacement.len() + 2);
+    let mut rest = markdown;
+    let mut replaced_once = false;
+
+    while let Some(start) = rest.find("<!--") {
+        let after_start = &rest[start + 4..];
+        let Some(end) = after_start.find("-->") else {
+            return Err("unterminated HTML comment while upserting bolt:v1 metadata".into());
+        };
+        let inner = after_start[..end].trim();
+        let is_bolt = inner.strip_prefix("bolt:v1").is_some_and(|b| b.is_empty() || b.starts_with(char::is_whitespace));
+        out.push_str(&rest[..start]);
+        if is_bolt {
+            if !replaced_once {
+                out.push_str(&replacement);
+                replaced_once = true;
+            }
+        } else {
+            out.push_str(&rest[start..start + 4 + end + 3]);
+        }
+        rest = &after_start[end + 3..];
+    }
+    out.push_str(rest);
+
+    if !replaced_once {
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if !out.is_empty() && !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        out.push_str(&replacement);
+        out.push('\n');
+    }
+    Ok(out)
+}
+
 /// Parsed fields of a `<!-- bolt:v1 ... -->` hidden PR comment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForgeComment {
@@ -306,6 +348,20 @@ mod tests {
         squashed.parent_b3s = vec![[0x88; 32]];
         assert!(check_forge_comment(&squashed, &parsed, false).is_err());
         check_forge_comment(&squashed, &parsed, true).unwrap();
+
+        // Conflicting duplicate comments must fail closed.
+        let dup = format!("{comment}\n{}", format_forge_comment(&squashed));
+        assert!(parse_forge_comment(&dup).is_err());
+
+        // Idempotent upsert: preserves unrelated comments, refreshes on force-push!
+        let initial = "## PR\n<!-- human note -->\nBody.\n";
+        let stamped1 = upsert_forge_comment(initial, &p).unwrap();
+        assert!(stamped1.contains("<!-- human note -->"));
+        assert_eq!(parse_forge_comment(&stamped1).unwrap().commit_b3, p.commit_b3);
+        let stamped2 = upsert_forge_comment(&stamped1, &squashed).unwrap();
+        assert!(stamped2.contains("<!-- human note -->"));
+        assert_eq!(parse_forge_comment(&stamped2).unwrap().commit_b3, squashed.commit_b3);
+        assert_eq!(stamped2.matches("<!-- bolt:v1").count(), 1);
     }
 
     #[test]

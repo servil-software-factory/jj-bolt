@@ -6,7 +6,7 @@
 use crate::VERSION;
 use crate::boundaries::{
     check_forge_comment, check_patch_headers, format_bound_tag, format_forge_comment, format_patch_headers, format_release_meta, parse_forge_comment,
-    parse_patch_headers, verify_provenance,
+    parse_patch_headers, upsert_forge_comment, verify_provenance,
 };
 use crate::shim::load_missing_policy;
 use git_bolt::canonical::{ContextKeys, sanitize_for_tty};
@@ -39,7 +39,7 @@ Core commands:
   jj-bolt version
 
 Cross-boundary smuggling commands:
-  jj-bolt forge-comment [<rev>]                       print invisible `<!-- bolt:v1 ... -->` Markdown comment for PRs
+  jj-bolt forge-comment [<rev>] [--upsert]            print (or upsert into stdin PR body) `<!-- bolt:v1 ... -->`
   jj-bolt verify-forge-comment [<rev>] [--tree-only] [--text <md>]  verify PR comment from stdin (or --text)
   jj-bolt patch-headers [<rev>]                       print RFC 5322 `X-Bolt-*` headers for email patches
   jj-bolt verify-patch-headers [<rev>] [--tree-only]  verify RFC 5322 `X-Bolt-*` patch headers from stdin
@@ -442,15 +442,31 @@ fn read_stdin_bounded(max_bytes: usize) -> Result<String, String> {
 }
 
 fn cmd_forge_comment(args: &[String]) -> Result<i32, String> {
-    if args.len() > 1 {
-        return Err("usage: jj-bolt forge-comment [<rev>]".into());
+    let mut rev: Option<String> = None;
+    let mut upsert = false;
+    for a in args {
+        match a.as_str() {
+            "--upsert" => upsert = true,
+            other if other.starts_with('-') => return Err(format!("unknown option for forge-comment: {other}")),
+            other => {
+                if rev.is_some() {
+                    return Err("usage: jj-bolt forge-comment [<rev>] [--upsert]".into());
+                }
+                rev = Some(other.to_owned());
+            }
+        }
     }
-    let rev = args.first().map(|s| s.as_str()).unwrap_or("@");
-    let resolved = resolve_jj_rev(rev)?;
+    let rev_s = rev.as_deref().unwrap_or("@");
+    let resolved = resolve_jj_rev(rev_s)?;
     let git_root = find_jj_git_root()?;
     let mut repo = GitRepo::open(Some(&git_root))?;
     let prov = verify_provenance(&mut repo, &resolved)?;
-    println!("{}", format_forge_comment(&prov));
+    if upsert {
+        let body = read_stdin_bounded(4 * 1024 * 1024)?;
+        print!("{}", upsert_forge_comment(&body, &prov)?);
+    } else {
+        println!("{}", format_forge_comment(&prov));
+    }
     Ok(0)
 }
 

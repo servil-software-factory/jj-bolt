@@ -38,11 +38,15 @@ Output shows `[bolt ]` (verified carrying), `[plain]` (no headers), or `[FAIL ]`
 
 GitHub's **"Squash and merge"** button creates a brand-new commit on the server and **strips custom `bolt-*` headers** from the PR's commits. However, the squashed commit's **tree** is identical to the PR tip's tree.
 
-Append an invisible Markdown HTML comment to your PR description:
+Emit or **idempotently upsert** an invisible Markdown HTML comment into your PR description (refreshing cleanly after force-pushes while preserving any unrelated HTML comments):
 
 ```sh
+# Print the comment once:
 jj bolt forge-comment @-
 # <!-- bolt:v1 commit=<64-hex> tree=<64-hex> parents=<64-hex,...|none> -->
+
+# Or idempotently update an existing GitHub PR description in one line (safe to re-run after force-push!):
+gh pr edit --body "$(gh pr view --json body --jq .body | jj bolt forge-comment @- --upsert)"
 ```
 
 Verify the PR tip (full commit + tree + parents) or the resulting GitHub Squash & Merge commit (`--tree-only`):
@@ -51,11 +55,14 @@ Verify the PR tip (full commit + tree + parents) or the resulting GitHub Squash 
 gh pr view 123 --json body --jq .body | jj bolt verify-forge-comment main --tree-only
 ```
 
-### Honest downsides of invisible web-forge comments
+Automate verification in CI across both PR pushes and Squash & Merge using the ready-to-copy GitHub Actions workflow in **[`examples/bolt-forge-verify.yml`](examples/bolt-forge-verify.yml)**.
+
+### Honest downsides of invisible web-forge comments (and mitigations)
 1. **Editable by anyone with PR edit rights** (or a compromised forge): an unsigned HTML comment inside a PR body is only as trustworthy as the forge account/audit log unless mirrored externally or bound by a signed commit/release tag.
-2. **Stale after force-pushes:** if you push a new commit to the PR without updating the HTML comment, `verify-forge-comment` will (correctly!) fail closed until refreshed.
-3. **Hidden from human reviewers:** invisible Markdown comments don't clutter the PR, which also means humans don't notice if the comment was omitted or stripped unless CI checks for it.
+2. **Stale after force-pushes:** if you push a new commit to the PR without updating the HTML comment, `verify-forge-comment` will (correctly!) fail closed until refreshed. *Mitigation:* use `jj bolt forge-comment --upsert` in your push alias so refreshing is a single idempotent command.
+3. **Hidden from human reviewers:** invisible Markdown comments don't clutter the PR, which also means humans don't notice if the comment was omitted or stripped unless CI checks for it. *Mitigation:* enforce it in CI with [`examples/bolt-forge-verify.yml`](examples/bolt-forge-verify.yml).
 4. **Visible in raw Markdown / notification emails / edit history:** anyone editing the PR description sees the raw `<!-- bolt:v1 ... -->` line.
+5. **Conflicting duplicates rejected:** `parse_forge_comment` scans the whole document and fails closed if two conflicting `<!-- bolt:v1 ... -->` blocks appear, preventing a second comment from fooling verification.
 
 ---
 

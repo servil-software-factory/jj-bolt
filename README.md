@@ -6,6 +6,8 @@
 
 ## Why `jj-bolt`?
 
+> **Read the full team story in [WHY.md](WHY.md)** — how one `jj` user adopts `jj-bolt` frictionlessly today and later saves both their own bacon and their Git-using colleagues' bacon (companion to [`git-bolt`'s "Maya, Sam, and Dana" story](https://github.com/servil-software-factory/git-bolt/blob/main/README.md#how-it-works-on-a-real-team-maya-sam-and-dana) and [`git-bolt/DESIGN.md`](https://github.com/servil-software-factory/git-bolt/blob/main/DESIGN.md)).
+
 Every Git-backed `jj` repository still relies on SHA-1 (SHA1DC) object IDs on the wire. `jj-bolt` weaves 256-bit BLAKE3 hashes (`bolt-tree`, `bolt-parent`, `bolt-gitlink`) into your Git commits at `jj git push` time and verifies them automatically on `jj git fetch` and `jj git clone` — with **near-zero friction**:
 
 - **Zero Git upgrade needed:** unlike `git-bolt` (which currently requires Git 2.56+ native `[hook]` config), `jj-bolt` plugs directly into Jujutsu's built-in `git.executable-path` setting and works out of the box on stock macOS Apple Git (2.54) and Ubuntu/Debian Git (2.53).
@@ -60,7 +62,7 @@ jj bolt policy --missing ignore|warn|error [--local | --global]
 jj bolt version
 
 # Cross-boundary smuggling (see BOUNDARIES.md for full workflows & honest downsides):
-jj bolt forge-comment [<rev>]                       # invisible `<!-- bolt:v1 ... -->` Markdown comment for PRs
+jj bolt forge-comment [<rev>] [--upsert]            # invisible `<!-- bolt:v1 ... -->` Markdown comment for PRs
 jj bolt verify-forge-comment [<rev>] [--tree-only]  # verify PR comment (use --tree-only for Squash & Merge!)
 jj bolt patch-headers [<rev>]                       # RFC 5322 `X-Bolt-*` email headers for format-patch / git am
 jj bolt verify-patch-headers [<rev>] [--tree-only]  # verify `X-Bolt-*` patch headers from stdin
@@ -68,7 +70,7 @@ jj bolt tag-name <tag> [<rev>]                      # `<tag>+blake3-<64-hex>` di
 jj bolt release-meta [<rev>] [--format all|oci|intoto|cargo|pyproject|json]
 ```
 
-See **[BOUNDARIES.md](BOUNDARIES.md)** for full recipes covering `jj` TUIs (`jjui`/`lazyjj`), GitHub/GitLab Squash & Merge PRs, RFC 5322 email patches, digest-bound tags, OCI containers, in-toto/SLSA `DigestSet`s, Cargo `[package.metadata.bolt]`, and Python `[tool.bolt]`.
+See **[WHY.md](WHY.md)** for the full motivation & mixed-team story, **[BOUNDARIES.md](BOUNDARIES.md)** for `jj` TUIs (`jjui`/`lazyjj`), GitHub/GitLab Squash & Merge PRs, RFC 5322 email patches, digest-bound tags, OCI containers, in-toto/SLSA `DigestSet`s, Cargo `[package.metadata.bolt]`, and Python `[tool.bolt]`, and **[`examples/bolt-forge-verify.yml`](examples/bolt-forge-verify.yml)** for a ready-to-use GitHub Actions workflow.
 
 ## Honest limits & caveats
 

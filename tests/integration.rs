@@ -454,6 +454,26 @@ fn deletion_push_scope_config_working_copy_id_and_cross_boundary_commands() {
     let vfc_ok = run_jj_bolt_raw(&bob, &home, &["verify-forge-comment", "@", "--text", &format!("PR body\n\n{fc}\n")]);
     assert!(vfc_ok.status.success(), "verify-forge-comment failed: {}", String::from_utf8_lossy(&vfc_ok.stderr));
 
+    // Upsert into existing PR body via stdin (preserves unrelated comments and refreshes in place!)
+    let mut up_cmd = Command::new(jj_bolt_bin())
+        .args(["forge-comment", "@", "--upsert"])
+        .current_dir(&bob)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("PATH", path_with_bins())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    up_cmd.stdin.as_mut().unwrap().write_all(b"PR summary\n<!-- keep me -->\n<!-- bolt:v1 commit=old -->\n").unwrap();
+    let up_out = up_cmd.wait_with_output().unwrap();
+    assert!(up_out.status.success(), "forge-comment --upsert failed: {}", String::from_utf8_lossy(&up_out.stderr));
+    let up_body = String::from_utf8_lossy(&up_out.stdout).into_owned();
+    assert!(up_body.contains("<!-- keep me -->") && up_body.contains(&fc) && !up_body.contains("commit=old"));
+    assert!(run_jj_bolt_raw(&bob, &home, &["verify-forge-comment", "@", "--text", &up_body]).status.success());
+
     // Simulate a squash commit with identical tree but different message/commit ID -> fails full, passes --tree-only!
     run_jj(&bob, &home, &["new", "main@origin"]);
     fs::write(bob.join("live.txt"), "v2-modified\n").unwrap();

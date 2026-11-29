@@ -1,0 +1,57 @@
+# Example GitHub Actions workflow for verifying invisible `<!-- bolt:v1 ... -->`
+# PR comments across BOTH pull-request pushes and GitHub's "Squash and merge".
+#
+# Copy into `.github/workflows/bolt-forge-verify.yml` and pin `jj-bolt` to a
+# specific commit hash before enabling in production.
+name: Verify BLAKE3 forge provenance
+
+on:
+  pull_request:
+    types: [opened, edited, synchronize, reopened]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  verify-bolt:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+
+      - name: Install jj + jj-bolt (pin --rev to a reviewed commit in production)
+        run: |
+          cargo install --locked --git https://github.com/servil-software-factory/jj-bolt --rev acbd79897a926c1c360d7f0d2d44b72a188c2172
+          curl -fsSL https://github.com/jj-vcs/jj/releases/download/v0.47.1/jj-v0.47.1-x86_64-unknown-linux-musl.tar.gz -o /tmp/jj.tgz
+          echo "4b3629e3a42a1675b3cf94f6f0f023c6c289811b08e89e22301fc6761775c1ba  /tmp/jj.tgz" | sha256sum -c -
+          tar -xzf /tmp/jj.tgz -C "$HOME/.cargo/bin" ./jj
+          jj git init --colocate .
+
+      - name: Verify full PR provenance (commit + tree + parents)
+        if: github.event_name == 'pull_request'
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          if printf '%s' "$PR_BODY" | grep -q '<!-- bolt:v1 '; then
+            printf '%s' "$PR_BODY" | jj-bolt verify-forge-comment "$HEAD_SHA"
+          else
+            echo "::notice::PR carries no bolt:v1 comment (change to exit 1 to require it)"
+          fi
+
+      - name: Verify squashed tree on main after GitHub Squash & Merge
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT_SHA: ${{ github.sha }}
+        run: |
+          PR_BODY=$(gh api "repos/${{ github.repository }}/commits/${COMMIT_SHA}/pulls" --jq '.[0].body // ""')
+          if printf '%s' "$PR_BODY" | grep -q '<!-- bolt:v1 '; then
+            printf '%s' "$PR_BODY" | jj-bolt verify-forge-comment "$COMMIT_SHA" --tree-only
+          else
+            echo "::notice::Merged commit has no associated bolt:v1 PR comment"
+          fi
