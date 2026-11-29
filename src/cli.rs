@@ -8,12 +8,13 @@ use crate::boundaries::{
     check_forge_comment, check_patch_headers, format_bound_tag, format_forge_comment, format_patch_headers, format_release_meta, parse_forge_comment,
     parse_patch_headers, upsert_forge_comment, verify_provenance,
 };
+use crate::shim::MissingPolicy;
 use crate::shim::load_missing_policy;
 use git_bolt::canonical::{ContextKeys, sanitize_for_tty};
-use git_bolt::chain::{ChainErrorKind, peel_to_commit, verify_commit_chain};
+use git_bolt::chain::{ChainErrorKind, VerifySession, peel_to_commit, verify_commit_chain_in_session};
 use git_bolt::git::GitRepo;
-use git_bolt::hex::{decode_lower_hex, to_hex};
-use git_bolt::hooks::{check_revision, fsck_repo, set_missing_policy};
+use git_bolt::hex::{agree, decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
+use git_bolt::hooks::{check_revision, set_missing_policy};
 use std::env;
 use std::io::{self, Read};
 use std::path::PathBuf;
@@ -95,8 +96,19 @@ fn resolve_shim_path() -> String {
     "jj-bolt-git".to_owned()
 }
 
+/// Build a `jj` command honoring `JJ_WORKSPACE_ROOT` (exported by `jj -R <repo> bolt ...`, M9).
+fn jj_command() -> Command {
+    let mut cmd = Command::new("jj");
+    if let Some(ws) = env::var_os("JJ_WORKSPACE_ROOT")
+        && !ws.is_empty()
+    {
+        cmd.arg("-R").arg(ws);
+    }
+    cmd
+}
+
 fn jj_cmd(args: &[&str]) -> Result<String, String> {
-    let out = Command::new("jj").args(args).output().map_err(|e| format!("failed to run jj: {e}"))?;
+    let out = jj_command().args(args).output().map_err(|e| format!("failed to run jj: {e}"))?;
     if !out.status.success() {
         return Err(format!("jj {} failed: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()));
     }
@@ -106,7 +118,7 @@ fn jj_cmd(args: &[&str]) -> Result<String, String> {
 /// Read the raw TOML value of `key` ONLY in the specified scope (`--user` or `--repo`),
 /// returning `None` if unset at that layer (never leaking inherited config into `--repo`).
 fn jj_config_get_in_scope(scope: &str, key: &str) -> Option<String> {
-    let out = Command::new("jj").args(["config", "list", scope, key]).output().ok()?;
+    let out = jj_command().args(["config", "list", scope, key]).output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -133,7 +145,7 @@ fn unquote_toml_string(raw: &str) -> String {
 }
 
 fn find_jj_git_root() -> Result<PathBuf, String> {
-    let out = Command::new("jj").args(["--ignore-working-copy", "git", "root"]).output();
+    let out = jj_command().args(["--ignore-working-copy", "git", "root"]).output();
     if let Ok(o) = out
         && o.status.success()
     {
@@ -148,7 +160,7 @@ fn find_jj_git_root() -> Result<PathBuf, String> {
 /// Resolve a `jj` revset (snapshotting the working copy so `@` reflects edits!)
 /// or fall back to a raw Git revision/refname.
 fn resolve_jj_rev(rev: &str) -> Result<String, String> {
-    let out = Command::new("jj").args(["log", "-r", rev, "--no-graph", "-T", "commit_id ++ \"\\n\""]).output();
+    let out = jj_command().args(["log", "-r", rev, "--no-graph", "-T", "commit_id ++ \"\\n\""]).output();
     if let Ok(o) = out
         && o.status.success()
     {
@@ -176,9 +188,10 @@ fn cmd_enable(args: &[String]) -> Result<i32, String> {
     }
     let shim = resolve_shim_path();
     let _ = jj_cmd(&["--version"])?;
+    if scope == "--repo" {
+        let _ = find_jj_git_root()?;
+    }
 
-    // Save scope-specific pre-existing values so `disable` round-trips cleanly without
-    // materializing inherited user config into `--repo` or clobbering existing `aliases.bolt`.
     if let Some(prev_git) = jj_config_get_in_scope(scope, "git.executable-path") {
         let prev_unq = unquote_toml_string(&prev_git);
         if !prev_unq.is_empty() && prev_unq != "git" && !prev_unq.ends_with("jj-bolt-git") {
@@ -218,13 +231,17 @@ fn cmd_disable(args: &[String]) -> Result<i32, String> {
         }
     }
     let _ = jj_cmd(&["--version"])?;
+    // L3: `disable --repo` outside a repository must fail clearly instead of reporting success.
+    if scope == "--repo" {
+        let _ = find_jj_git_root()?;
+    }
 
     if let Some(saved_raw) = jj_config_get_in_scope(scope, "jj-bolt.saved-git-path") {
         let saved = unquote_toml_string(&saved_raw);
-        let _ = jj_cmd(&["config", "set", scope, "git.executable-path", &saved]);
+        jj_cmd(&["config", "set", scope, "git.executable-path", &saved])?;
         let _ = jj_cmd(&["config", "unset", scope, "jj-bolt.saved-git-path"]);
-    } else {
-        let _ = jj_cmd(&["config", "unset", scope, "git.executable-path"]);
+    } else if jj_config_get_in_scope(scope, "git.executable-path").is_some() {
+        jj_cmd(&["config", "unset", scope, "git.executable-path"])?;
     }
 
     if jj_config_get_in_scope(scope, "jj-bolt.managed-alias").is_some() {
@@ -235,11 +252,21 @@ fn cmd_disable(args: &[String]) -> Result<i32, String> {
         let _ = jj_cmd(&["config", "unset", scope, "templates.log"]);
         let _ = jj_cmd(&["config", "unset", scope, "jj-bolt.managed-log-template"]);
     }
-    let _ = jj_cmd(&["config", "unset", scope, "template-aliases.'bolt_badge(c)'"]);
+    if jj_config_get_in_scope(scope, "template-aliases.'bolt_badge(c)'").is_some() {
+        let _ = jj_cmd(&["config", "unset", scope, "template-aliases.'bolt_badge(c)'"]);
+    }
 
     let label = if scope == "--user" { "user" } else { "repo" };
     println!("Disabled jj-bolt ({label} jj config cleaned).");
     Ok(0)
+}
+
+/// True for local `jj` / Git operational refs (`refs/jj/keep/*`, non-bare `refs/heads/*`,
+/// `refs/stash`, `refs/notes/*`) that are plain by design under `jj` and exempt from
+/// `bolt.missing = error` while STILL verified fail-closed for tampering and `+blake3-` pins (M8).
+fn is_local_jj_ref(is_bare: bool, refname: &str) -> bool {
+    refname.starts_with("refs/jj/keep/")
+        || (!is_bare && (refname == "HEAD" || refname == "refs/stash" || refname.starts_with("refs/heads/") || refname.starts_with("refs/notes/")))
 }
 
 fn cmd_fsck(args: &[String]) -> Result<i32, String> {
@@ -248,7 +275,41 @@ fn cmd_fsck(args: &[String]) -> Result<i32, String> {
     }
     let git_root = find_jj_git_root()?;
     let mut repo = GitRepo::open(Some(&git_root))?;
-    println!("{}", fsck_repo(&mut repo)?);
+    let ctx = ContextKeys::new();
+    let policy = load_missing_policy(&repo)?;
+    let refs = repo.for_each_ref(None)?;
+
+    let mut session = VerifySession::new(true);
+    let mut checked = 0usize;
+    let mut carrying_tips = 0usize;
+    for (refname, oid) in &refs {
+        let pin = extract_blake3_pin_from_refname(refname)?;
+        let commit_oid = match peel_to_commit(&mut repo, oid) {
+            Ok(c) => c,
+            Err(e) if e.kind == ChainErrorKind::NotACommit => {
+                if pin.is_some() {
+                    return Err(format!("ref {} pins a BLAKE3 commit digest but target is not a commit", sanitize_for_tty(refname)));
+                }
+                continue;
+            }
+            Err(e) => return Err(format!("ref {}: {}", sanitize_for_tty(refname), e.message)),
+        };
+        let rep = verify_commit_chain_in_session(&mut repo, &ctx, &commit_oid, pin.as_ref(), false, &mut session)
+            .map_err(|e| format!("ref {}: {}", sanitize_for_tty(refname), e.message))?;
+        checked += 1;
+        if rep.tip_carries_lines {
+            carrying_tips += 1;
+        } else if pin.is_none() && !is_local_jj_ref(repo.is_bare, refname) {
+            match policy {
+                MissingPolicy::Ignore => {}
+                MissingPolicy::Warn => eprintln!("jj-bolt: warning: ref {} carries no BLAKE3 headers", sanitize_for_tty(refname)),
+                MissingPolicy::Error => {
+                    return Err(format!("ref {} has no BLAKE3 bolt headers (bolt.missing=error)", sanitize_for_tty(refname)));
+                }
+            }
+        }
+    }
+    println!("jj-bolt fsck: {checked} ref(s) verified cleanly ({carrying_tips} carrying BLAKE3 headers).");
     Ok(0)
 }
 
@@ -263,6 +324,13 @@ fn cmd_id(args: &[String]) -> Result<i32, String> {
     let p = verify_provenance(&mut repo, &resolved)?;
     println!("{}", to_hex(&p.commit_b3));
     Ok(0)
+}
+
+/// Extract an optional `+blake3-<64-hex>` pin from a `jj` bookmark/tag name
+/// (stripping trailing `@<remote>` if present, M7).
+fn extract_pin_from_jj_rev_arg(rev: &str) -> Result<Option<[u8; 32]>, String> {
+    let candidate = rev.split_once('@').map(|(lhs, _)| lhs).unwrap_or(rev);
+    extract_blake3_pin_from_refname(candidate)
 }
 
 fn cmd_check(args: &[String]) -> Result<i32, String> {
@@ -289,10 +357,14 @@ fn cmd_check(args: &[String]) -> Result<i32, String> {
         i += 1;
     }
     let rev_s = rev.as_deref().unwrap_or("@");
+    // M7: extract `+blake3-` pin from bookmark/tag name BEFORE revset resolution turns it into 40-hex!
+    let pin_from_arg = extract_pin_from_jj_rev_arg(rev_s)?;
+    let merged_expected =
+        agree(pin_from_arg, expected, |a, b| format!("conflicting BLAKE3 expectations: refname pins {}, --expect requests {}", to_hex(a), to_hex(b)))?;
     let resolved = resolve_jj_rev(rev_s)?;
     let git_root = find_jj_git_root()?;
     let mut repo = GitRepo::open(Some(&git_root))?;
-    println!("{}", check_revision(&mut repo, &resolved, expected.as_ref(), no_shallow)?);
+    println!("{}", check_revision(&mut repo, &resolved, merged_expected.as_ref(), no_shallow)?);
     Ok(0)
 }
 
@@ -317,6 +389,7 @@ fn cmd_log(args: &[String]) -> Result<i32, String> {
     let tmpl = r#"commit_id ++ "\t" ++ change_id.short(8) ++ "\t" ++ bookmarks ++ "\t" ++ description.first_line() ++ "\n""#;
     let out = jj_cmd(&["log", "-r", &revset, "--no-graph", "-T", tmpl])?;
 
+    let mut session = VerifySession::new(true);
     let mut had_tamper = false;
     for line in out.lines() {
         let mut parts = line.splitn(4, '\t');
@@ -332,7 +405,7 @@ fn cmd_log(args: &[String]) -> Result<i32, String> {
         let Ok(oid) = decode_lower_hex::<20>(cid_s) else {
             continue;
         };
-        let (badge, b3_short) = match verify_commit_chain(&mut repo, &ctx, &oid, None, true, true) {
+        let (badge, b3_short) = match verify_commit_chain_in_session(&mut repo, &ctx, &oid, None, true, &mut session) {
             Ok(rep) => {
                 let b3 = rep.digest.map(|d| to_hex(&d)[..12].to_owned()).unwrap_or_else(|| "????????????".into());
                 (if rep.tip_carries_lines { "bolt" } else { "plain" }, b3)
@@ -361,19 +434,24 @@ fn cmd_coverage(args: &[String]) -> Result<i32, String> {
     let ctx = ContextKeys::new();
     let policy = load_missing_policy(&repo)?;
     let refs = repo.for_each_ref(None)?;
+    let mut session = VerifySession::new(true);
     let mut carrying = 0usize;
     let mut plain_tips = Vec::new();
     let mut total_commit_refs = 0usize;
 
     for (refname, oid) in refs {
+        // L7: exclude internal jj GC-keep pins from ref-tip coverage ratios.
+        if refname.starts_with("refs/jj/keep/") {
+            continue;
+        }
         let commit_oid = match peel_to_commit(&mut repo, &oid) {
             Ok(c) => c,
             Err(e) if e.kind == ChainErrorKind::NotACommit => continue,
             Err(e) => return Err(format!("ref {}: {}", sanitize_for_tty(&refname), e.message)),
         };
         total_commit_refs += 1;
-        let rep =
-            verify_commit_chain(&mut repo, &ctx, &commit_oid, None, true, false).map_err(|e| format!("ref {}: {}", sanitize_for_tty(&refname), e.message))?;
+        let rep = verify_commit_chain_in_session(&mut repo, &ctx, &commit_oid, None, false, &mut session)
+            .map_err(|e| format!("ref {}: {}", sanitize_for_tty(&refname), e.message))?;
         if rep.tip_carries_lines {
             carrying += 1;
         } else {
@@ -394,12 +472,13 @@ fn cmd_coverage(args: &[String]) -> Result<i32, String> {
 
 fn cmd_policy(args: &[String]) -> Result<i32, String> {
     let mut global = false;
+    let mut local = false;
     let mut missing: Option<String> = None;
     let mut i = 0usize;
     while i < args.len() {
         match args[i].as_str() {
             "--global" | "--user" => global = true,
-            "--local" | "--repo" => global = false,
+            "--local" | "--repo" => local = true,
             "--missing" => {
                 i += 1;
                 let v = args.get(i).ok_or("--missing requires ignore|warn|error")?;
@@ -408,6 +487,9 @@ fn cmd_policy(args: &[String]) -> Result<i32, String> {
             other => return Err(format!("unknown option for policy: {other}")),
         }
         i += 1;
+    }
+    if global && local {
+        return Err("cannot pass both --global and --local".into());
     }
     let pol = missing.ok_or("usage: jj-bolt policy --missing ignore|warn|error [--local | --global]")?;
     if global {

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Planted-fault negative controls for jj-bolt.
 
-Copies the repository to a private temporary directory, plants one security
+Verifies an unmutated baseline passes `cargo nextest run --locked` first (M11),
+then copies the repository to a private temporary directory, plants one security
 regression at a time, and requires `cargo nextest run --locked` to fail with
 at least one failing test for every planted fault.
 """
@@ -19,8 +20,8 @@ FAULTS = [
     (
         "skip_fetch_verification",
         "src/shim.rs",
-        "        for u in &verify_targets {\n            verify_fetched_ref(&mut repo, &ctx, u, &missing_policy, &mut warnings)?;\n        }",
-        "        let _ = (&mut repo, &ctx, &verify_targets, &missing_policy, &mut warnings);",
+        "        for u in &verify_targets {\n            verify_fetched_ref(&mut repo, &ctx, u, &missing_policy, &mut warnings, &mut session)?;\n        }",
+        "        let _ = (&mut repo, &ctx, &verify_targets, &missing_policy, &mut warnings, &mut session);",
     ),
     (
         "skip_fetch_rollback",
@@ -41,6 +42,24 @@ FAULTS = [
         "    let mut c0 = DigestCache::memory_only();\n    let commit_b3 = compute_commit_digest(repo, &ctx, &commit_sha1, &mut c0).map_err(|e| e.message)?;\n    let rep = git_bolt::chain::VerifyReport { commit_oid: commit_sha1, digest: Some(commit_b3), carrying_commits: 0, plain_commits: 0, tip_carries_lines: false, shallow_boundary_hit: false };",
     ),
 ]
+
+
+def check_baseline() -> bool:
+    env = dict(os.environ)
+    env["CARGO_TARGET_DIR"] = str(ROOT / "target" / "controls")
+    proc = subprocess.run(
+        ["cargo", "nextest", "run", "--locked"],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode != 0:
+        print(f"ERROR: unmutated baseline FAILED (exit {proc.returncode}); refusing to run negative controls!", file=sys.stderr)
+        print(proc.stderr[-1200:], file=sys.stderr)
+        return False
+    print("BASELINE OK (unmutated suite passes).")
+    return True
 
 
 def run_control(name: str, rel_path: str, old: str, new: str) -> bool:
@@ -75,6 +94,8 @@ def run_control(name: str, rel_path: str, old: str, new: str) -> bool:
 
 
 def main() -> int:
+    if not check_baseline():
+        return 1
     ok = True
     for name, rel, old, new in FAULTS:
         if not run_control(name, rel, old, new):

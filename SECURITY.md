@@ -15,5 +15,7 @@ In scope:
 - Malformed porcelain/state inputs causing silent bypass or command injection.
 
 Out of scope:
-- Compromised local `git` or `jj` binaries on `PATH`, or malicious local `.git/config` hooks.
+- Compromised local `git` or `jj` binaries on `PATH`, malicious local `.git/config` hooks, or callers explicitly setting `JJ_BOLT_SKIP_HOOK=1` (emergency bypass) / `JJ_BOLT_REAL_GIT`.
+- Direct plain `git fetch` / `git pull` commands run outside `jj` in a colocated repo (install `git-bolt` alongside `jj-bolt` to guard plain `git`).
 - Stripped headers on branch tips under default `bolt.missing = ignore` without `+blake3-` pins (documented in `README.md`).
+- Commitment scope and reliance boundaries are inherited from [`git-bolt` `SPEC.md §5`](https://github.com/servil-software-factory/git-bolt/blob/main/SPEC.md#5-what-a-git-bolt-commitment-binds-and-reliance-boundaries).

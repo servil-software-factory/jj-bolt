@@ -77,11 +77,13 @@ See **[WHY.md](WHY.md)** for the full motivation & mixed-team story, **[BOUNDARI
 Read these before relying on `jj-bolt`:
 
 - **Stamping happens on `jj git push`, not locally:** local unpushed commits in `jj` remain plain until pushed (avoiding overhead and stale headers while rewriting drafts).
-- **Commit SHA-1 changes on push:** because `bolt-*` headers are added on push, the pushed commit gets a new SHA-1 while keeping the same `jj` `change-id`. Your next `jj git fetch` automatically evolves your local commit(s) to the pushed SHA-1 with zero divergence. (Back-to-back pushes before fetching work transparently via local lease translation in `<git-dir>/jj-bolt-state`.)
-- **Signed commits (`gpgsig` / `gpgsig-sha256`):** left untouched so existing cryptographic signatures are never invalidated.
+- **Commit SHA-1 changes on push (and amend-before-fetch workflow note):** because `bolt-*` headers are added on push, the pushed commit gets a new SHA-1 while keeping the same `jj` `change-id`. Your next `jj git fetch` automatically evolves your local commit(s) to the pushed SHA-1 with zero divergence **when you haven't rewritten the commit in between**. If you amend a pushed commit *before* running `jj git fetch`, `jj` will see both your local rewrite and the remote stamped commit as divergent copies of the same change; to avoid that, either run `jj git fetch` before amending a pushed commit or run `jj git push` again first. (Back-to-back pushes and `jj git push --deleted` before fetching work transparently via local lease translation in `<git-dir>/jj-bolt-state`.)
+- **Colocated plain `git fetch`:** in a colocated repo, `jj-bolt` intercepts `jj git fetch` / `jj git push`, not direct `git fetch` / `git pull` commands. If you also run plain `git` commands in a colocated repo, enable [`git-bolt`](https://github.com/servil-software-factory/git-bolt) (`git bolt enable --local`) alongside `jj-bolt`.
+- **Signed commits (`gpgsig` / `gpgsig-sha256`):** left untouched so existing cryptographic signatures are never invalidated (if `git.sign-on-push = true` signs every commit, no `bolt-*` headers are attached).
 - **Default `bolt.missing = ignore`:** catches tampering against any commit that retains `bolt-*` headers (including historical commits anchored by later carrying commits), but an attacker controlling a mirror can strip headers from a branch tip unless you opt into `jj bolt policy --missing error` or digest-bound `+blake3-<64-hex>` ref names.
-- **SHA-256 Git repos:** `jj-bolt-git` stands aside silently on non-SHA-1 Git repositories rather than breaking them.
-- **No independent human security audit yet** (see [QUALITY.md](QUALITY.md) and [SECURITY.md](SECURITY.md)).
+- **SHA-256 Git repos:** `jj-bolt-git` stands aside silently ONLY when `git rev-parse --show-object-format` explicitly returns `sha256`; any probe error fails closed rather than bypassing integrity checks.
+- **Environment overrides:** `JJ_BOLT_REAL_GIT` overrides which underlying `git` binary the shim invokes; `JJ_BOLT_SKIP_HOOK=1` bypasses shim verification and stamping (for emergency recovery only).
+- **No independent human security audit yet** (independent whole-repo AI adversarial audit tracked in [#1](https://github.com/servil-software-factory/jj-bolt/issues/1); see [QUALITY.md](QUALITY.md) and [SECURITY.md](SECURITY.md)).
 
 ## License
 

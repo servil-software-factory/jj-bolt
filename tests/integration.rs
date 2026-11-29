@@ -373,7 +373,9 @@ fn signed_commits_and_remote_plain_history_untouched_on_push() {
     let up_signed = String::from_utf8_lossy(&run_git(&up, &home, &["rev-parse", "refs/heads/signed-branch"]).stdout).trim().to_owned();
     assert_eq!(up_signed, to_hex(&signed_oid), "gpgsig-signed commit must NOT be modified");
 
-    // Verify a rejected push (stale --force-with-lease) does NOT record a bogus lease!
+    // Verify a REAL server-rejected push (stale --force-with-lease using an existing commit OID
+    // `signed_oid` which differs from remote main's `c0_hex` so `git push` actually runs and gets rejected!)
+    // does NOT record a lease (F3)!
     let stale_push = Command::new(jj_bolt_git_bin())
         .args([
             "--git-dir",
@@ -381,14 +383,20 @@ fn signed_commits_and_remote_plain_history_untouched_on_push() {
             "push",
             "--porcelain",
             "--no-verify",
-            &format!("--force-with-lease=refs/heads/main:{}", "ab".repeat(20)),
+            &format!("--force-with-lease=refs/heads/main:{}", to_hex(&signed_oid)),
             "--",
             "origin",
             &format!("{}:refs/heads/main", revs[1]),
         ])
         .output()
         .unwrap();
-    assert!(!stale_push.status.success(), "stale lease push must fail");
+    assert!(!stale_push.status.success(), "stale lease push must fail at server");
+    let stale_stdout = String::from_utf8_lossy(&stale_push.stdout);
+    assert!(
+        stale_stdout.contains("[rejected]") || String::from_utf8_lossy(&stale_push.stderr).contains("rejected"),
+        "expected actual server rejection:\nstdout={stale_stdout}\nstderr={}",
+        String::from_utf8_lossy(&stale_push.stderr)
+    );
     let st = jj_bolt::state::BoltState::load(&bob.join(".git")).unwrap();
     assert!(!st.leases.contains_key(&("origin".to_owned(), "refs/heads/main".to_owned())), "rejected push must NOT record a lease for refs/heads/main");
 
@@ -529,6 +537,149 @@ fn deletion_push_scope_config_working_copy_id_and_cross_boundary_commands() {
     let bl_s = String::from_utf8_lossy(&bolt_log.stdout);
     assert!(bl_s.contains("[bolt ]"), "expected [bolt ] badge for main@origin in jj-bolt log:\n{bl_s}");
     assert!(bl_s.contains("[plain]"), "expected [plain] badge for unpushed @ in jj-bolt log:\n{bl_s}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn audit_hardening_c1_h1_m6_m7_m8_m9_and_fault_coverage() {
+    let root = temp_dir("audit-hardening");
+    let (up, c1_oid) = create_upstream_with_carrying_commit(&root);
+    let c1_hex = to_hex(&c1_oid);
+    let home = root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    run_jj(&root, &home, &["config", "set", "--user", "user.name", "Alice"]);
+    run_jj(&root, &home, &["config", "set", "--user", "user.email", "alice@example.com"]);
+    assert!(run_jj_bolt_raw(&root, &home, &["enable", "--user"]).status.success());
+
+    // Build a forged carrying commit on upstream (swapped tree, stale/mismatched bolt-tree).
+    let mut up_repo = GitRepo::open(Some(&up)).unwrap();
+    let (_, c1_raw) = up_repo.read_object(&c1_oid).unwrap();
+    let c1_parsed = git_bolt::chain::parse_commit(c1_raw.clone()).unwrap();
+    let evil_blob = up_repo.hash_object_write(ObjKind::Blob, b"EVIL PAYLOAD\n").unwrap();
+    let evil_tree_entry = format!("100644 blob {}\thello.txt\n", to_hex(&evil_blob));
+    let mut mktree = Command::new("git")
+        .args(["--git-dir", up.to_str().unwrap(), "mktree"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    use std::io::Write;
+    mktree.stdin.as_mut().unwrap().write_all(evil_tree_entry.as_bytes()).unwrap();
+    let evil_tree_hex = String::from_utf8_lossy(&mktree.wait_with_output().unwrap().stdout).trim().to_owned();
+    let old_tree_hex = to_hex(&c1_parsed.tree);
+    let forged_str = String::from_utf8(c1_raw).unwrap().replace(&old_tree_hex, &evil_tree_hex);
+    let forged_oid = up_repo.hash_object_write(ObjKind::Commit, forged_str.as_bytes()).unwrap();
+    let forged_hex = to_hex(&forged_oid);
+
+    // Clone clean non-colocated repo for C1 & H1 checks.
+    let nc = root.join("nc");
+    run_jj(&root, &home, &["git", "clone", "--no-colocate", up.to_str().unwrap(), nc.to_str().unwrap()]);
+    let nc_gd = nc.join(".jj/repo/store/git");
+
+    // 1. C1(b): Malicious remote advertises forged `evil` + D/F-colliding `zz` & `zz/b` so `git fetch`
+    // exits non-zero AFTER writing `refs/jj/remote-bookmarks/origin/evil`.
+    // Rollback MUST delete `evil` immediately so a follow-up quiet fetch NEVER imports it!
+    run_git(&up, &home, &["update-ref", "refs/heads/evil", &forged_hex]);
+    run_git(&up, &home, &["pack-refs", "--all"]);
+    let packed_path = up.join("packed-refs");
+    let orig_packed = fs::read_to_string(&packed_path).unwrap();
+    fs::write(&packed_path, format!("{orig_packed}{c1_hex} refs/heads/zz\n{c1_hex} refs/heads/zz/b\n")).unwrap();
+    let df_fetch = run_jj_raw(&nc, &home, &["git", "fetch"]);
+    assert!(!df_fetch.status.success(), "D/F partial fetch must fail");
+    let evil_ref =
+        Command::new("git").args(["--git-dir", nc_gd.to_str().unwrap(), "show-ref", "--verify", "refs/jj/remote-bookmarks/origin/evil"]).output().unwrap();
+    assert!(!evil_ref.status.success(), "C1: partial fetch MUST roll back forged refs/jj/remote-bookmarks/origin/evil");
+    // Remove the D/F collision; next fetch must STILL reject `evil`!
+    fs::write(&packed_path, &orig_packed).unwrap();
+    let second_fetch = run_jj_raw(&nc, &home, &["git", "fetch"]);
+    assert!(!second_fetch.status.success(), "forged evil branch must still be rejected");
+    run_git(&up, &home, &["update-ref", "-d", "refs/heads/evil"]);
+
+    // 2. F1 & F2: Forged force-update of an ALREADY-EXISTING remote ref (`main`) must fail
+    // AND roll `refs/jj/remote-bookmarks/origin/main` back to `c1_hex`!
+    run_git(&up, &home, &["update-ref", "refs/heads/main", &forged_hex]);
+    let upd_fetch = run_jj_raw(&nc, &home, &["git", "fetch"]);
+    assert!(!upd_fetch.status.success(), "F1: forged update of existing main must fail");
+    let main_after = String::from_utf8_lossy(&run_git(&nc_gd, &home, &["rev-parse", "refs/jj/remote-bookmarks/origin/main"]).stdout).trim().to_owned();
+    assert_eq!(main_after, c1_hex, "F2: rollback must restore existing main ref to exact old OID");
+    run_git(&up, &home, &["update-ref", "refs/heads/main", &c1_hex]);
+
+    // 3. H1: `safe.bareRepository = explicit` on non-colocated repo must NEVER silently bypass
+    // verification and import a forged branch!
+    run_git(&up, &home, &["update-ref", "refs/heads/evil2", &forged_hex]);
+    run_git(&root, &home, &["config", "--global", "safe.bareRepository", "explicit"]);
+    let h1_fetch = run_jj_raw(&nc, &home, &["git", "fetch"]);
+    assert!(!h1_fetch.status.success(), "H1: safe.bareRepository=explicit must fail closed, never silently import forged branch");
+    let evil2_ref =
+        Command::new("git").args(["--git-dir", nc_gd.to_str().unwrap(), "show-ref", "--verify", "refs/jj/remote-bookmarks/origin/evil2"]).output().unwrap();
+    assert!(!evil2_ref.status.success(), "H1: evil2 staging ref must be rolled back");
+    run_git(&root, &home, &["config", "--global", "--unset-all", "safe.bareRepository"]);
+    run_git(&up, &home, &["update-ref", "-d", "refs/heads/evil2"]);
+
+    // 4. Colocated repo: test F4 (2-parent merge with 2 unpushed parents), M6 (local tag + bookmark),
+    // F7 & M7 (`--expect` + bookmark `+blake3-` pin), M8 (`policy --missing error` + `fsck`), M9 (`JJ_WORKSPACE_ROOT`).
+    let col = root.join("col");
+    run_jj(&root, &home, &["git", "clone", "--colocate", up.to_str().unwrap(), col.to_str().unwrap()]);
+
+    // F4: Two-parent merge with BOTH parents unpushed must stamp & reparent BOTH parents cleanly!
+    run_jj(&col, &home, &["new", "main@origin", "-m", "left parent"]);
+    fs::write(col.join("left.txt"), "L\n").unwrap();
+    run_jj(&col, &home, &["bookmark", "create", "left", "-r", "@"]);
+    run_jj(&col, &home, &["new", "main@origin", "-m", "right parent"]);
+    fs::write(col.join("right.txt"), "R\n").unwrap();
+    run_jj(&col, &home, &["bookmark", "create", "right", "-r", "@"]);
+    run_jj(&col, &home, &["new", "left", "right", "-m", "two-parent merge"]);
+    run_jj(&col, &home, &["bookmark", "create", "merged", "-r", "@"]);
+    // M6: Create a local tag on `merged` before pushing — must STILL stamp in colocated repo!
+    run_jj(&col, &home, &["tag", "set", "v-local", "-r", "merged"]);
+    run_jj(&col, &home, &["git", "push", "--bookmark", "merged"]);
+    let up_merged_cat = String::from_utf8_lossy(&run_git(&up, &home, &["cat-file", "-p", "refs/heads/merged"]).stdout).into_owned();
+    assert!(up_merged_cat.contains("bolt-tree blake3 "), "M6: colocated locally-tagged commit must be stamped");
+    assert_eq!(up_merged_cat.matches("bolt-parent blake3 ").count(), 2, "F4: two-parent merge must have 2 bolt-parent headers");
+    let up_p2_cat = String::from_utf8_lossy(&run_git(&up, &home, &["cat-file", "-p", "refs/heads/merged^2"]).stdout).into_owned();
+    assert!(up_p2_cat.contains("bolt-tree blake3 "), "F4: second unpushed merge parent must be reparented to stamped commit");
+    let mut up_verify_repo = GitRepo::open(Some(&up)).unwrap();
+    git_bolt::hooks::fsck_repo(&mut up_verify_repo).expect("upstream bare repo must pass git-bolt fsck after merge push");
+
+    // F7 & M7: `--expect <zeros>` and `rel+blake3-<zeros>` bookmark name must BOTH fail closed!
+    let zeros = "0".repeat(64);
+    let bad_expect = run_jj_bolt_raw(&col, &home, &["check", "main@origin", "--expect", &zeros]);
+    assert!(!bad_expect.status.success(), "F7: wrong --expect digest must fail closed");
+    let bad_pin_bm = format!("rel+blake3-{zeros}");
+    run_jj(&col, &home, &["bookmark", "create", &bad_pin_bm, "-r", "main@origin"]);
+    let bad_pin_chk = run_jj_bolt_raw(&col, &home, &["check", &bad_pin_bm]);
+    assert!(!bad_pin_chk.status.success(), "M7: wrong +blake3- pin in bookmark name must fail closed");
+    run_jj(&col, &home, &["bookmark", "delete", &bad_pin_bm]);
+
+    // M8: After fetching the stamped remote refs back, `policy --missing error` + `jj-bolt fsck`
+    // must pass even though local `refs/jj/keep/*` refs point at plain local commits!
+    run_jj(&col, &home, &["tag", "delete", "v-local"]);
+    run_jj(&col, &home, &["git", "fetch"]);
+    assert!(run_jj_bolt_raw(&col, &home, &["policy", "--missing", "error"]).status.success());
+    let fsck_strict = run_jj_bolt_raw(&col, &home, &["fsck"]);
+    assert!(
+        fsck_strict.status.success(),
+        "M8: fsck under bolt.missing=error must allow local refs/jj/keep/*: {}",
+        String::from_utf8_lossy(&fsck_strict.stderr)
+    );
+
+    // M9: `JJ_WORKSPACE_ROOT` invoked from an unrelated directory must target `col`, not CWD!
+    let elsewhere = root.join("elsewhere");
+    fs::create_dir_all(&elsewhere).unwrap();
+    let expected_id = String::from_utf8_lossy(&run_jj_bolt_raw(&col, &home, &["id", "main@origin"]).stdout).trim().to_owned();
+    let ws_id_out = Command::new(jj_bolt_bin())
+        .args(["id", "main@origin"])
+        .current_dir(&elsewhere)
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", home.join(".config"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("JJ_WORKSPACE_ROOT", &col)
+        .env("PATH", path_with_bins())
+        .output()
+        .unwrap();
+    assert!(ws_id_out.status.success(), "M9: JJ_WORKSPACE_ROOT lookup failed: {}", String::from_utf8_lossy(&ws_id_out.stderr));
+    assert_eq!(String::from_utf8_lossy(&ws_id_out.stdout).trim(), expected_id);
 
     let _ = fs::remove_dir_all(&root);
 }

@@ -58,7 +58,7 @@ gh pr view 123 --json body --jq .body | jj bolt verify-forge-comment main --tree
 Automate verification in CI across both PR pushes and Squash & Merge using the ready-to-copy GitHub Actions workflow in **[`examples/bolt-forge-verify.yml`](examples/bolt-forge-verify.yml)**.
 
 ### Honest downsides of invisible web-forge comments (and mitigations)
-1. **Editable by anyone with PR edit rights** (or a compromised forge): an unsigned HTML comment inside a PR body is only as trustworthy as the forge account/audit log unless mirrored externally or bound by a signed commit/release tag.
+1. **Editable by anyone with PR edit rights** (or a compromised forge): relying on an unsigned HTML comment inside a PR body means relying on the forge account and audit log unless it is mirrored externally or bound by a signed commit or digest-bound release tag (`<tag>+blake3-<64-hex>`).
 2. **Stale after force-pushes:** if you push a new commit to the PR without updating the HTML comment, `verify-forge-comment` will (correctly!) fail closed until refreshed. *Mitigation:* use `jj bolt forge-comment --upsert` in your push alias so refreshing is a single idempotent command.
 3. **Hidden from human reviewers:** invisible Markdown comments don't clutter the PR, which also means humans don't notice if the comment was omitted or stripped unless CI checks for it. *Mitigation:* enforce it in CI with [`examples/bolt-forge-verify.yml`](examples/bolt-forge-verify.yml).
 4. **Visible in raw Markdown / notification emails / edit history:** anyone editing the PR description sees the raw `<!-- bolt:v1 ... -->` line.
