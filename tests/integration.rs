@@ -8,6 +8,7 @@ use git_bolt::git::{GitRepo, ObjKind, Oid};
 use git_bolt::hex::to_hex;
 use git_bolt::hooks::fsck_repo;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -680,6 +681,129 @@ fn audit_hardening_c1_h1_m6_m7_m8_m9_and_fault_coverage() {
         .unwrap();
     assert!(ws_id_out.status.success(), "M9: JJ_WORKSPACE_ROOT lookup failed: {}", String::from_utf8_lossy(&ws_id_out.stderr));
     assert_eq!(String::from_utf8_lossy(&ws_id_out.stdout).trim(), expected_id);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn audit_m2_m3_m4_shallow_multiremote_and_signed_parent() {
+    let root = temp_dir("jj-bolt-m234");
+    let home = root.join("home");
+    let up = root.join("up.git");
+    let other = root.join("other.git");
+    let seed = root.join("seed");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&up).unwrap();
+    fs::create_dir_all(&other).unwrap();
+    fs::create_dir_all(&seed).unwrap();
+
+    // Seed upstream with 2 plain commits so a `--depth 1` shallow clone hits a real
+    // truncated plain ancestor (M2).
+    run_git(&up, &home, &["init", "--bare", "-b", "main"]);
+    run_git(&other, &home, &["init", "--bare", "-b", "main"]);
+    run_git(&seed, &home, &["init", "-b", "main"]);
+    run_git(&seed, &home, &["config", "user.name", "Test"]);
+    run_git(&seed, &home, &["config", "user.email", "test@example.com"]);
+    fs::write(seed.join("a.txt"), "root\n").unwrap();
+    run_git(&seed, &home, &["add", "a.txt"]);
+    run_git(&seed, &home, &["commit", "-m", "plain root"]);
+    fs::write(seed.join("b.txt"), "second\n").unwrap();
+    run_git(&seed, &home, &["add", "b.txt"]);
+    run_git(&seed, &home, &["commit", "-m", "plain tip"]);
+    run_git(&seed, &home, &["remote", "add", "origin", up.to_str().unwrap()]);
+    run_git(&seed, &home, &["push", "origin", "main"]);
+
+    // Enable jj-bolt globally for `home` and set jj user identity.
+    run_jj(&root, &home, &["config", "set", "--user", "user.name", "Test"]);
+    run_jj(&root, &home, &["config", "set", "--user", "user.email", "test@example.com"]);
+    let en = run_jj_bolt_raw(&root, &home, &["enable"]);
+    assert!(en.status.success(), "enable failed: {}", String::from_utf8_lossy(&en.stderr));
+
+    // --- M2: Shallow clone over plain history ---
+    // Default policy warns & pushes unstamped instead of failing with `missing git object`.
+    let sh = root.join("shallow");
+    let file_up = format!("file://{}", up.display());
+    run_jj(&root, &home, &["git", "clone", "--colocate", "--depth", "1", &file_up, sh.to_str().unwrap()]);
+    run_jj(&sh, &home, &["new", "main@origin", "-m", "shallow work"]);
+    fs::write(sh.join("w.txt"), "w\n").unwrap();
+    run_jj(&sh, &home, &["bookmark", "create", "w", "-r", "@"]);
+    let sh_push = run_jj_raw(&sh, &home, &["git", "push", "-b", "w"]);
+    assert!(sh_push.status.success(), "M2: shallow clone push under default policy must succeed: {}", String::from_utf8_lossy(&sh_push.stderr));
+    let sh_stderr = String::from_utf8_lossy(&sh_push.stderr);
+    assert!(sh_stderr.contains(".git/shallow"), "M2: shallow clone push must warn about .git/shallow: {sh_stderr}");
+
+    // Under `bolt.missing=error`, shallow clone push over plain history must fail closed with clear message!
+    assert!(run_jj_bolt_raw(&sh, &home, &["policy", "--missing", "error"]).status.success());
+    run_jj(&sh, &home, &["new", "w", "-m", "shallow strict"]);
+    fs::write(sh.join("w2.txt"), "w2\n").unwrap();
+    run_jj(&sh, &home, &["bookmark", "create", "w2", "-r", "@"]);
+    let sh_strict = run_jj_raw(&sh, &home, &["git", "push", "-b", "w2"]);
+    assert!(!sh_strict.status.success(), "M2: shallow clone push under bolt.missing=error must fail closed");
+    let sh_strict_err = String::from_utf8_lossy(&sh_strict.stderr);
+    assert!(sh_strict_err.contains(".git/shallow"), "M2: strict failure must explain .git/shallow: {sh_strict_err}");
+
+    // --- M3: Per-remote reparenting scope (never replace plain history on second remote) ---
+    let ws = root.join("ws");
+    run_jj(&root, &home, &["git", "clone", "--colocate", up.to_str().unwrap(), ws.to_str().unwrap()]);
+    run_jj(&ws, &home, &["new", "main@origin", "-m", "shared parent P"]);
+    fs::write(ws.join("p.txt"), "P\n").unwrap();
+    run_jj(&ws, &home, &["bookmark", "create", "topic", "-r", "@"]);
+    let plain_p = String::from_utf8_lossy(&run_jj(&ws, &home, &["log", "-r", "topic", "-T", "commit_id", "--no-graph"]).stdout).trim().to_owned();
+    // Push topic to `origin` (stamps P -> P' on origin).
+    run_jj(&ws, &home, &["git", "push", "--remote", "origin", "-b", "topic"]);
+    // Push PLAIN P out-of-band to `other`.
+    run_git(&ws, &home, &["push", "-q", other.to_str().unwrap(), &format!("{plain_p}:refs/heads/topic")]);
+    run_jj(&ws, &home, &["git", "remote", "add", "other", other.to_str().unwrap()]);
+    run_jj(&ws, &home, &["git", "fetch", "--remote", "other"]);
+    run_jj(&ws, &home, &["bookmark", "track", "topic", "--remote", "other"]);
+    // Add child on top of P and push to `other`: must preserve plain P as ancestor on `other`!
+    run_jj(&ws, &home, &["new", "topic", "-m", "child on plain P"]);
+    fs::write(ws.join("c.txt"), "C\n").unwrap();
+    run_jj(&ws, &home, &["bookmark", "set", "topic", "-r", "@"]);
+    run_jj(&ws, &home, &["git", "push", "--remote", "other", "-b", "topic"]);
+    let anc = Command::new("git")
+        .args(["--git-dir", other.to_str().unwrap(), "merge-base", "--is-ancestor", &plain_p, "refs/heads/topic"])
+        .env("HOME", &home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .status()
+        .unwrap();
+    assert!(anc.success(), "M3: pushing child to `other` must keep already-published plain P as ancestor on `other`");
+    let other_child_cat = String::from_utf8_lossy(&run_git(&other, &home, &["cat-file", "-p", "refs/heads/topic"]).stdout).into_owned();
+    assert!(other_child_cat.contains("bolt-tree blake3 "), "M3: child commit pushed to `other` must still carry BLAKE3 headers");
+
+    // --- M4: Signed commit on unsigned unpushed parent freezes parent (no duplicate publication) ---
+    let ws4 = root.join("ws4");
+    run_jj(&root, &home, &["git", "clone", "--colocate", up.to_str().unwrap(), ws4.to_str().unwrap()]);
+    run_jj(&ws4, &home, &["new", "main@origin", "-m", "unsigned parent"]);
+    fs::write(ws4.join("up.txt"), "up\n").unwrap();
+    run_jj(&ws4, &home, &["bookmark", "create", "parent", "-r", "@"]);
+    let parent_oid = String::from_utf8_lossy(&run_jj(&ws4, &home, &["log", "-r", "parent", "-T", "commit_id", "--no-graph"]).stdout).trim().to_owned();
+    let tree_oid = String::from_utf8_lossy(&run_git(&ws4, &home, &["rev-parse", &format!("{parent_oid}^{{tree}}")]).stdout).trim().to_owned();
+    let signed_raw = format!(
+        "tree {tree_oid}\nparent {parent_oid}\nauthor Test <test@example.com> 1700000000 +0000\ncommitter Test <test@example.com> 1700000000 +0000\ngpgsig -----BEGIN SSH SIGNATURE-----\n U1NIU0lHAAAAAQAAADMAAAALc3NoLWVkMjU1MTkAAAAgAAAAAAAAAAAAAAAAAAAAAAAAAA\n -----END SSH SIGNATURE-----\n\nsigned child\n"
+    );
+    let mut ho = Command::new("git")
+        .args(["hash-object", "-t", "commit", "-w", "--stdin"])
+        .current_dir(&ws4)
+        .env("HOME", &home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    ho.stdin.as_mut().unwrap().write_all(signed_raw.as_bytes()).unwrap();
+    let ho_out = ho.wait_with_output().unwrap();
+    assert!(ho_out.status.success());
+    let signed_oid = String::from_utf8_lossy(&ho_out.stdout).trim().to_owned();
+    run_git(&ws4, &home, &["update-ref", "refs/heads/signed", &signed_oid]);
+    run_jj(&ws4, &home, &["git", "import"]);
+    run_jj(&ws4, &home, &["git", "push", "-b", "signed", "-b", "parent"]);
+    let up_signed = String::from_utf8_lossy(&run_git(&up, &home, &["rev-parse", "refs/heads/signed"]).stdout).trim().to_owned();
+    let up_signed_parent = String::from_utf8_lossy(&run_git(&up, &home, &["rev-parse", "refs/heads/signed^"]).stdout).trim().to_owned();
+    let up_parent = String::from_utf8_lossy(&run_git(&up, &home, &["rev-parse", "refs/heads/parent"]).stdout).trim().to_owned();
+    assert_eq!(up_signed, signed_oid, "M4: signed commit must not be rewritten");
+    assert_eq!(up_signed_parent, parent_oid, "M4: signed commit's parent must remain intact");
+    assert_eq!(up_parent, parent_oid, "M4: unsigned ancestor of signed commit must not be stamped into a duplicate commit");
 
     let _ = fs::remove_dir_all(&root);
 }

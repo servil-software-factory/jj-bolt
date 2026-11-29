@@ -35,7 +35,7 @@ pub fn verify_provenance(repo: &mut GitRepo, rev: &str) -> Result<VerifiedProven
     let empty_gitlinks = GitlinkMap::new();
     let gitlinks = match &parsed.class {
         CommitClass::Carrying { gitlinks, .. } => gitlinks,
-        CommitClass::Plain | CommitClass::Stale => &empty_gitlinks,
+        CommitClass::Plain | CommitClass::Stale | CommitClass::Unsupported => &empty_gitlinks,
     };
     let mut cache = DigestCache::memory_only();
     let tree_b3 = compute_tree_digest(repo, &ctx, &parsed.tree, gitlinks, &mut cache).map_err(|e| e.message)?;

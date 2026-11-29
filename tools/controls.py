@@ -39,7 +39,7 @@ FAULTS = [
         "skip_id_verification",
         "src/boundaries.rs",
         "    let rep = verify_commit_chain(repo, &ctx, &commit_sha1, None, true, true).map_err(|e| e.message)?;\n    let commit_b3 = rep.digest.ok_or_else(|| \"missing verified commit BLAKE3 digest\".to_string())?;",
-        "    let mut c0 = DigestCache::memory_only();\n    let commit_b3 = compute_commit_digest(repo, &ctx, &commit_sha1, &mut c0).map_err(|e| e.message)?;\n    let rep = git_bolt::chain::VerifyReport { commit_oid: commit_sha1, digest: Some(commit_b3), carrying_commits: 0, plain_commits: 0, tip_carries_lines: false, shallow_boundary_hit: false };",
+        "    let mut c0 = DigestCache::memory_only();\n    let commit_b3 = compute_commit_digest(repo, &ctx, &commit_sha1, &mut c0).map_err(|e| e.message)?;\n    let rep = git_bolt::chain::VerifyReport { commit_oid: commit_sha1, status: git_bolt::chain::CommitmentStatus::Absent, digest: Some(commit_b3), carrying_commits: 0, plain_commits: 0, tip_carries_lines: false, shallow_boundary_hit: false, ancestry: git_bolt::chain::AncestryCoverage::CompleteToRoots, submodules: git_bolt::chain::SubmoduleCoverage::default(), unknown_companion_algorithms: Vec::new() };",
     ),
 ]
 

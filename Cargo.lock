@@ -20,7 +20,7 @@ checksum = "3360fcf56b8c8707d84d4e52f68f1058a047ba82ddadc2b00290de4febc5b370"
 [[package]]
 name = "git-bolt"
 version = "0.5.0"
-source = "git+https://github.com/servil-software-factory/git-bolt.git?rev=6a8145326a4a1baf1f7ab3657488d5e90539827c#6a8145326a4a1baf1f7ab3657488d5e90539827c"
+source = "git+https://github.com/servil-software-factory/git-bolt.git?rev=57d707943a6e4e2f45fdc0225ca1b1eb4be5ac3b#57d707943a6e4e2f45fdc0225ca1b1eb4be5ac3b"
 dependencies = [
  "blake3-servil-core",
 ]

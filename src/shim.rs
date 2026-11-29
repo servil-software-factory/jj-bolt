@@ -18,7 +18,7 @@
 //!   stamped tip before pushing, translates `--force-with-lease` for both
 //!   updates and deletion-only pushes, and rewrites porcelain output cleanly.
 
-use crate::state::BoltState;
+use crate::state::{BoltState, BoltStateLock};
 use git_bolt::canonical::{ContextKeys, has_gpgsig_header, sanitize_for_tty, split_header_body};
 use git_bolt::chain::{ChainErrorKind, CommitClass, VerifySession, add_blake3_headers_to_commit, parse_commit, peel_to_commit, verify_commit_chain_in_session};
 use git_bolt::git::{GitRepo, ObjKind, Oid, ZERO_OID};
@@ -600,10 +600,10 @@ fn extract_push_remote(push_args: &[OsString]) -> Option<String> {
 }
 
 /// List commits in topological order (oldest first) reachable from `tip` that
-/// are not yet on any remote-tracking ref, remote tag, or excluded base commit.
-/// NOTE (M6): intentionally does NOT exclude local `refs/tags/*` so unpushed
-/// local tags in colocated repos are stamped identically to non-colocated repos.
-fn list_unpushed_commits(real_git: &Path, git_dir: &Path, tip: &Oid, extra_excludes: &[Oid]) -> Result<Vec<Oid>, String> {
+/// are not yet on `remote`'s own remote-tracking refs, remote tags, or excluded
+/// base commits (M3: scoped per remote so plain history on `remote` is never
+/// replaced by another remote's stamped twin; M6: never excludes local tags).
+fn list_unpushed_commits(real_git: &Path, git_dir: &Path, remote: &str, tip: &Oid, extra_excludes: &[Oid]) -> Result<Vec<Oid>, String> {
     let mut cmd = Command::new(real_git);
     cmd.arg("--git-dir").arg(git_dir).arg("--no-replace-objects").env("GIT_NO_REPLACE_OBJECTS", "1").args([
         "rev-list",
@@ -611,9 +611,9 @@ fn list_unpushed_commits(real_git: &Path, git_dir: &Path, tip: &Oid, extra_exclu
         "--topo-order",
         &to_hex(tip),
         "--not",
-        "--glob=refs/remotes/*",
-        "--glob=refs/jj/remote-bookmarks/*",
-        "--glob=refs/jj/remote-tags/*",
+        &format!("--glob=refs/remotes/{remote}/*"),
+        &format!("--glob=refs/jj/remote-bookmarks/{remote}/*"),
+        &format!("--glob=refs/jj/remote-tags/{remote}/*"),
     ]);
     for ex in extra_excludes {
         if *ex != ZERO_OID {
@@ -636,6 +636,45 @@ fn list_unpushed_commits(real_git: &Path, git_dir: &Path, tip: &Oid, extra_exclu
     Ok(commits)
 }
 
+/// Return `true` iff `commit_oid` or any reachable plain (non-bolt-carrying)
+/// ancestor sits at a `.git/shallow` boundary whose parent object is missing
+/// from this shallow clone (M2). Canonical BLAKE3 commit digests cannot be
+/// computed past a truncated plain ancestor without fabricating incompatible
+/// digests.
+fn has_plain_shallow_boundary(repo: &mut GitRepo, start_oid: &Oid) -> Result<bool, String> {
+    if repo.shallow.is_empty() {
+        return Ok(false);
+    }
+    let mut stack = vec![*start_oid];
+    let mut seen = HashSet::new();
+    while let Some(oid) = stack.pop() {
+        if !seen.insert(oid) {
+            continue;
+        }
+        let (kind, raw) = repo.read_object(&oid).map_err(|e| e.message)?;
+        if kind != ObjKind::Commit {
+            continue;
+        }
+        let parsed = parse_commit(raw).map_err(|e| e.message)?;
+        // Carrying commits already embed their canonical `bolt-tree` + `bolt-parent`
+        // digests, so `compute_commit_digest` stops here without reading parents.
+        if matches!(parsed.class, CommitClass::Carrying { .. }) {
+            continue;
+        }
+        if repo.shallow.contains(&oid) {
+            for p in &parsed.parents {
+                if repo.object_info(p).is_err() {
+                    return Ok(true);
+                }
+            }
+        }
+        for p in parsed.parents {
+            stack.push(p);
+        }
+    }
+    Ok(false)
+}
+
 /// Stamp unsigned unpushed commits on `jj git push`, verify every stamped tip
 /// before uploading, and translate `--force-with-lease` (including deletions).
 fn handle_push(real_git: &Path, args: &[OsString], inv: &GitInvocation) -> Result<i32, String> {
@@ -655,32 +694,102 @@ fn handle_push(real_git: &Path, args: &[OsString], inv: &GitInvocation) -> Resul
     let target_dir = resolve_target_dir(inv);
     let mut repo = open_git_repo_for_inv(real_git, inv, target_dir.as_deref())?;
     let ctx = ContextKeys::new();
+    let missing_policy = load_missing_policy(&repo)?;
     let remote = extract_push_remote(push_args).unwrap_or_else(|| "origin".to_owned());
 
     let mut leases_by_ref: HashMap<String, Oid> = HashMap::new();
-    let mut has_oid_refspecs = false;
+    let mut refspecs: Vec<(usize, Oid, String)> = Vec::new();
     let mut has_leases = false;
-    for a in push_args {
+    for (idx, a) in push_args.iter().enumerate() {
         if let Some(s) = a.to_str() {
             if let Some((dst_ref, oid)) = parse_lease_arg(s) {
                 leases_by_ref.insert(dst_ref.to_owned(), oid);
                 has_leases = true;
-            } else if parse_oid_refspec(s).is_some() {
-                has_oid_refspecs = true;
+            } else if let Some((tip_oid, dst_ref)) = parse_oid_refspec(s) {
+                refspecs.push((idx, tip_oid, dst_ref.to_owned()));
             }
         }
     }
-    if !has_oid_refspecs && !has_leases {
+    if refspecs.is_empty() && !has_leases {
         return Ok(passthrough(real_git, args));
     }
 
+    // L4: Serialize load -> stamp -> push -> save across concurrent pushes.
+    let _state_lock = BoltStateLock::acquire(&repo.git_dir)?;
     let mut state = BoltState::load(&repo.git_dir)?;
+
+    // Prune any cached stamped objects that were garbage-collected (L4).
+    let stale_keys: Vec<(String, Oid)> = state.commits.iter().filter(|&(_, stamped)| repo.object_info(stamped).is_err()).map(|(k, _)| k.clone()).collect();
+    let mut state_changed = !stale_keys.is_empty();
+    for k in stale_keys {
+        state.commits.remove(&k);
+    }
+
+    // Pre-scan every refspec's unpushed chain for this remote so we can:
+    // 1. Freeze signed commits AND all of their unpushed ancestors (M4), preventing
+    //    duplicate publication or signature invalidation across multi-bookmark pushes.
+    // 2. Scope reparenting strictly to commits unpushed to `remote` or previously
+    //    stamped for `remote` (M3), never replacing plain history already on `remote`.
+    let mut chains_by_arg: HashMap<usize, Vec<Oid>> = HashMap::new();
+    let mut unpushed_union: HashSet<Oid> = HashSet::new();
+    for &(arg_idx, tip_oid, ref dst_ref) in &refspecs {
+        let mut excludes = Vec::new();
+        if let Some(l_oid) = leases_by_ref.get(dst_ref) {
+            if repo.object_info(l_oid).is_ok() {
+                excludes.push(*l_oid);
+            }
+            if let Some(mapped) = state.translate_lease(&remote, dst_ref, l_oid)
+                && repo.object_info(&mapped).is_ok()
+            {
+                excludes.push(mapped);
+            }
+        }
+        let chain = list_unpushed_commits(real_git, &repo.git_dir, &remote, &tip_oid, &excludes)?;
+        for &c in &chain {
+            unpushed_union.insert(c);
+        }
+        chains_by_arg.insert(arg_idx, chain);
+    }
+
+    // M4: Build parent links within `unpushed_union` and freeze every signed commit
+    // plus all of its unpushed ancestors.
+    let mut unpushed_parents: HashMap<Oid, Vec<Oid>> = HashMap::new();
+    let mut frozen_by_signature: HashSet<Oid> = HashSet::new();
+    let mut sig_stack: Vec<Oid> = Vec::new();
+    for &oid in &unpushed_union {
+        let (kind, raw) = repo.read_object(&oid).map_err(|e| e.message)?;
+        if kind != ObjKind::Commit {
+            continue;
+        }
+        let is_signed = has_gpgsig_header(&raw);
+        let parsed = parse_commit(raw).map_err(|e| e.message)?;
+        unpushed_parents.insert(oid, parsed.parents);
+        if is_signed && frozen_by_signature.insert(oid) {
+            sig_stack.push(oid);
+        }
+    }
+    while let Some(cur) = sig_stack.pop() {
+        if let Some(parents) = unpushed_parents.get(&cur) {
+            for &p in parents {
+                if unpushed_union.contains(&p) && frozen_by_signature.insert(p) {
+                    sig_stack.push(p);
+                }
+            }
+        }
+    }
+
+    // Per-remote mapping table for reparenting (M3): starts from confirmed mappings
+    // for `remote` alone, excluding any commit frozen by signature in this push.
+    let mut remote_commits: BTreeMap<Oid, Oid> =
+        state.commits_for_remote(&remote).into_iter().filter(|(orig, _)| !frozen_by_signature.contains(orig)).collect();
+
     let mut push_verify_session = VerifySession::new(true);
     let mut pushed_refs: HashMap<String, (Oid, Oid)> = HashMap::new();
+    let mut warned_shallow = false;
     let mut new_args: Vec<OsString> = Vec::with_capacity(args.len());
     new_args.extend_from_slice(&args[..=sub_idx]);
 
-    for a in push_args {
+    for (arg_idx, a) in push_args.iter().enumerate() {
         if let Some(s) = a.to_str() {
             if let Some((dst_ref, lease_oid)) = parse_lease_arg(s) {
                 if let Some(mapped_lease) = state.translate_lease(&remote, dst_ref, &lease_oid) {
@@ -688,46 +797,51 @@ fn handle_push(real_git: &Path, args: &[OsString], inv: &GitInvocation) -> Resul
                     continue;
                 }
             } else if let Some((tip_oid, dst_ref)) = parse_oid_refspec(s) {
-                let mut excludes = Vec::new();
-                if let Some(l_oid) = leases_by_ref.get(dst_ref) {
-                    // Only pass excludes that exist in this object store (L4: survives GC & invalid remote leases).
-                    if repo.object_info(l_oid).is_ok() {
-                        excludes.push(*l_oid);
-                    }
-                    if let Some(mapped) = state.translate_lease(&remote, dst_ref, l_oid)
-                        && repo.object_info(&mapped).is_ok()
-                    {
-                        excludes.push(mapped);
-                    }
-                }
-                let chain = list_unpushed_commits(real_git, &repo.git_dir, &tip_oid, &excludes)?;
+                let chain = chains_by_arg.get(&arg_idx).cloned().unwrap_or_default();
                 for orig_oid in chain {
-                    if let Some(&cached) = state.commits.get(&orig_oid) {
-                        if repo.object_info(&cached).is_ok() {
-                            continue;
-                        }
-                        // Cached stamped object was pruned by GC (L4): restamp cleanly.
-                        state.commits.remove(&orig_oid);
+                    if frozen_by_signature.contains(&orig_oid) {
+                        continue;
+                    }
+                    if let Some(&cached) = remote_commits.get(&orig_oid)
+                        && repo.object_info(&cached).is_ok()
+                    {
+                        continue;
                     }
                     let (kind, raw) = repo.read_object(&orig_oid).map_err(|e| e.message)?;
                     if kind != ObjKind::Commit {
                         continue;
                     }
-                    if has_gpgsig_header(&raw) {
-                        continue;
-                    }
                     let parsed = parse_commit(raw.clone()).map_err(|e| e.message)?;
-                    let reparented = reparent_raw_commit(&raw, &state.commits);
+                    let reparented = reparent_raw_commit(&raw, &remote_commits);
                     if matches!(parsed.class, CommitClass::Carrying { .. }) && reparented.is_none() {
                         continue;
                     }
                     let target_oid = if let Some(rep_bytes) = reparented { repo.hash_object_write(ObjKind::Commit, &rep_bytes)? } else { orig_oid };
+                    // M2: Check for a `.git/shallow` truncation over plain (pre-bolt) history
+                    // before calling `add_blake3_headers_to_commit`.
+                    if has_plain_shallow_boundary(&mut repo, &target_oid)? {
+                        let msg = format!(
+                            "cannot compute canonical BLAKE3 parent commitment for ref {} past .git/shallow boundary on plain (pre-bolt) history (run `git fetch --unshallow` or wait until upstream carries bolt-* headers)",
+                            sanitize_for_tty(dst_ref)
+                        );
+                        match missing_policy {
+                            MissingPolicy::Error => return Err(format!("{msg} (bolt.missing=error)")),
+                            MissingPolicy::Ignore | MissingPolicy::Warn => {
+                                if !warned_shallow {
+                                    eprintln!("jj-bolt: warning: {msg}; pushing unstamped");
+                                    warned_shallow = true;
+                                }
+                                continue;
+                            }
+                        }
+                    }
                     let stamped_oid = add_blake3_headers_to_commit(&mut repo, &target_oid)?;
                     if stamped_oid != orig_oid {
-                        state.commits.insert(orig_oid, stamped_oid);
+                        remote_commits.insert(orig_oid, stamped_oid);
+                        state.commits.insert((remote.clone(), orig_oid), stamped_oid);
                     }
                 }
-                let final_tip = state.commits.get(&tip_oid).copied().unwrap_or(tip_oid);
+                let final_tip = if frozen_by_signature.contains(&tip_oid) { tip_oid } else { remote_commits.get(&tip_oid).copied().unwrap_or(tip_oid) };
                 // M5: verify every stamped tip before pushing so jj-bolt can NEVER publish an invalid chain!
                 if final_tip != tip_oid {
                     verify_commit_chain_in_session(&mut repo, &ctx, &final_tip, None, false, &mut push_verify_session)
@@ -752,7 +866,6 @@ fn handle_push(real_git: &Path, args: &[OsString], inv: &GitInvocation) -> Resul
     let code = out.status.code().unwrap_or(1);
 
     let (rewritten_stdout, succeeded_refs, deleted_refs) = process_push_porcelain(&out.stdout, &pushed_refs);
-    let mut state_changed = false;
     for dst_ref in succeeded_refs {
         if let Some(&(orig_tip, stamped_tip)) = pushed_refs.get(&dst_ref)
             && stamped_tip != orig_tip
