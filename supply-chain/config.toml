@@ -1,0 +1,17 @@
+
+# cargo-vet config file
+
+[cargo-vet]
+version = "0.10"
+
+[policy.git-bolt]
+audit-as-crates-io = true
+
+[policy.jj-bolt]
+criteria = "agent-safe-to-deploy"
+dev-criteria = "agent-safe-to-run"
+
+[[exemptions.git-bolt]]
+version = "0.5.0@git:57d707943a6e4e2f45fdc0225ca1b1eb4be5ac3b"
+criteria = "agent-safe-to-deploy"
+notes = "Pre-1.0 git-bolt pin (37 commits behind 1.0.0/25f2c40, missing A1/A9/A14/C4/I3/I6/I7/I8 audit hardening); kept exempted until jj-bolt upgrades to git-bolt 1.0."

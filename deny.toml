@@ -1,0 +1,30 @@
+# Supply-chain dependency policy for jj-bolt (Servil Software Factory QA bar).
+# Checked in CI via `python3 tools/dependency_policy.py`.
+
+[graph]
+all-features = true
+
+[advisories]
+version = 2
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+
+[bans]
+multiple-versions = "deny"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = ["https://github.com/servil-software-factory/git-bolt.git"]
+
+[licenses]
+version = 2
+include-dev = true
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "TGPPL-1.0",
+]

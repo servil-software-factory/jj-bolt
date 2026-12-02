@@ -1,0 +1,29 @@
+
+# cargo-vet audits file
+
+[criteria.agent-safe-to-deploy]
+description = """
+Reviewed by an AI coding agent (not a human auditor) to the safe-to-deploy standard:
+no serious security vulnerability to production software exposed to adversary-controlled input.
+Does not imply built-in safe-to-deploy, so downstream importers opt in explicitly via criteria-map.
+"""
+implies = "agent-safe-to-run"
+
+[criteria.agent-safe-to-run]
+description = """
+Reviewed by an AI coding agent (not a human auditor) to the safe-to-run standard:
+safe to compile and run in development, test, or build environments.
+Does not imply built-in safe-to-run, so downstream importers opt in explicitly via criteria-map.
+"""
+
+[[audits.blake3-servil-core]]
+who = "Devon Jonte <devonjonte@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+version = "0.12.0+45a23f074c045ba970b00cd1a96d568fee8f7138"
+notes = "Line-by-line / byte-for-byte verification of all 70 source, assembly, and test files plus Cargo.toml.orig and CHANGELOG.md against servil-software-factory/BLAKE3@45a23f074c045ba970b00cd1a96d568fee8f7138 (also audited in servil-software-factory/git-bolt and git-bolt-app)."
+
+[[audits.blake3-servil-version]]
+who = "Devon Jonte <devonjonte@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+version = "0.12.0+45a23f074c045ba970b00cd1a96d568fee8f7138"
+notes = "Line-by-line audit of zero-unsafe build/version metadata crate matching servil-software-factory/BLAKE3@45a23f074c045ba970b00cd1a96d568fee8f7138 (also audited in servil-software-factory/git-bolt and git-bolt-app)."
