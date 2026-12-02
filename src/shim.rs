@@ -329,23 +329,11 @@ fn resolve_git_dir_abs(real_git: &Path, inv: &GitInvocation, target_dir: Option<
     }
 }
 
-/// Open `GitRepo` matching `inv` without letting `safe.bareRepository=explicit`
-/// reject bare non-colocated `.jj/repo/store/git` stores (H1).
+/// Open `GitRepo` matching `inv` by resolving the absolute git-dir first so
+/// `safe.bareRepository=explicit` never rejects non-colocated `.jj/repo/store/git` stores (H1).
 fn open_git_repo_for_inv(real_git: &Path, inv: &GitInvocation, target_dir: Option<&Path>) -> Result<GitRepo, String> {
-    if let Some(gd) = resolve_git_dir_abs(real_git, inv, target_dir) {
-        // When `inv.git_dir` was explicitly provided (as jj always does for non-colocated
-        // bare stores), `GIT_DIR` bypasses `safe.bareRepository=explicit` discovery errors
-        // in `GitRepo::open`, while non-bare colocated repos still resolve cleanly.
-        if let Ok(r) = GitRepo::open(Some(&gd)) {
-            return Ok(r);
-        }
-        // Retry with `--git-dir` explicitly via `GIT_DIR` in child? `GitRepo::open` uses `-C`.
-        // Fallback: open using `git -c safe.bareRepository=all` ONLY is not needed when we check
-        // whether `gd` is a bare repo directly; if `GitRepo::open(Some(&gd))` failed solely due to
-        // `safe.bareRepository=explicit`, surface a clear actionable error rather than silently bypassing!
-        return GitRepo::open(Some(&gd));
-    }
-    GitRepo::open(target_dir)
+    let resolved = resolve_git_dir_abs(real_git, inv, target_dir);
+    GitRepo::open(resolved.as_deref().or(target_dir))
 }
 
 /// Verify fetched refs on `jj git fetch` / `jj git clone`; roll back ALL ref
@@ -354,12 +342,7 @@ fn handle_fetch(real_git: &Path, args: &[OsString], inv: &GitInvocation) -> Resu
     let has_porcelain = args.iter().any(|a| a == "--porcelain");
     // NOTE (L2): on `git fetch`, `-n` means `--no-tags`, NOT `--dry-run`!
     let has_dry_run = args.iter().any(|a| a == "--dry-run");
-    if !has_porcelain || has_dry_run {
-        return Ok(passthrough(real_git, args));
-    }
-
-    // Stand aside cleanly ONLY for explicitly verified SHA-256 repos (H1).
-    if is_explicit_sha256_repo(real_git, inv) {
+    if !has_porcelain || has_dry_run || is_explicit_sha256_repo(real_git, inv) {
         return Ok(passthrough(real_git, args));
     }
 
@@ -377,50 +360,35 @@ fn handle_fetch(real_git: &Path, args: &[OsString], inv: &GitInvocation) -> Resu
     let code = out.status.code().unwrap_or(1);
     let parsed = parse_fetch_porcelain_bytes(&out.stdout);
     let mutated_refs: Vec<&FetchPorcelainUpdate> = parsed.updates.iter().filter(|u| is_mutated_fetch_line(u)).collect();
+    let rollback = || {
+        if let Some(gd) = &git_dir_abs
+            && !mutated_refs.is_empty()
+        {
+            rollback_fetched_refs(real_git, gd, &mutated_refs);
+        }
+    };
 
     // C1: Even if `git fetch` failed partially (exit != 0), roll back EVERY ref it wrote!
     if !out.status.success() {
-        if let Some(gd) = &git_dir_abs
-            && !mutated_refs.is_empty()
-        {
-            rollback_fetched_refs(real_git, gd, &mutated_refs);
-        }
+        rollback();
         return Ok(code);
     }
 
-    // C1: If ANY porcelain line was malformed or had a non-UTF-8 refname, roll back ALL
-    // mutated/pruned refs (including raw-byte refnames!) before failing closed!
-    if let Some(parse_err) = parsed.first_error {
-        if let Some(gd) = &git_dir_abs
-            && !mutated_refs.is_empty()
-        {
-            rollback_fetched_refs(real_git, gd, &mutated_refs);
-        }
-        return Err(parse_err);
-    }
-    for u in &parsed.updates {
-        if let Err(utf8_err) = u.dst_ref_str() {
-            if let Some(gd) = &git_dir_abs
-                && !mutated_refs.is_empty()
-            {
-                rollback_fetched_refs(real_git, gd, &mutated_refs);
-            }
-            return Err(utf8_err);
-        }
-    }
-
-    let verify_targets: Vec<&FetchPorcelainUpdate> =
-        parsed.updates.iter().filter(|u| matches!(u.flag, b' ' | b'+' | b'*' | b't') && u.new_oid != ZERO_OID).collect();
-
-    if verify_targets.is_empty() {
-        let _ = io::stdout().write_all(&out.stdout);
-        return Ok(0);
-    }
-
-    // Wrap setup + verification so ANY error rolls back ALL mutated/pruned refs!
-    // Share one VerifySession across all fetched refs (M10: O(refs + unique commits)).
+    // Single fail-closed validation/verification block: ANY parse, UTF-8, setup, or BLAKE3
+    // error triggers `rollback()` so no early exit can ever leave unverified refs behind.
     let mut warnings: Vec<String> = Vec::new();
-    let verify_res: Result<(), String> = (|| {
+    let check_res: Result<(), String> = (|| {
+        if let Some(parse_err) = parsed.first_error {
+            return Err(parse_err);
+        }
+        for u in &parsed.updates {
+            let _ = u.dst_ref_str()?;
+        }
+        let verify_targets: Vec<&FetchPorcelainUpdate> =
+            parsed.updates.iter().filter(|u| matches!(u.flag, b' ' | b'+' | b'*' | b't') && u.new_oid != ZERO_OID).collect();
+        if verify_targets.is_empty() {
+            return Ok(());
+        }
         let mut repo = open_git_repo_for_inv(real_git, inv, target_dir.as_deref())?;
         let ctx = ContextKeys::new();
         let missing_policy = load_missing_policy(&repo)?;
@@ -431,10 +399,8 @@ fn handle_fetch(real_git: &Path, args: &[OsString], inv: &GitInvocation) -> Resu
         Ok(())
     })();
 
-    if let Err(err_msg) = verify_res {
-        if let Some(gd) = &git_dir_abs {
-            rollback_fetched_refs(real_git, gd, &mutated_refs);
-        }
+    if let Err(err_msg) = check_res {
+        rollback();
         return Err(err_msg);
     }
 

@@ -26,7 +26,7 @@ FAULTS = [
     (
         "skip_fetch_rollback",
         "src/shim.rs",
-        "        if let Some(gd) = &git_dir_abs {\n            rollback_fetched_refs(real_git, gd, &mutated_refs);\n        }",
+        "        if let Some(gd) = &git_dir_abs\n            && !mutated_refs.is_empty()\n        {\n            rollback_fetched_refs(real_git, gd, &mutated_refs);\n        }",
         "        let _ = (&git_dir_abs, &mutated_refs);",
     ),
     (

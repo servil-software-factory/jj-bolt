@@ -98,12 +98,41 @@ pub fn upsert_forge_comment(markdown: &str, p: &VerifiedProvenance) -> Result<St
     Ok(out)
 }
 
-/// Parsed fields of a `<!-- bolt:v1 ... -->` hidden PR comment.
+/// Parsed cross-boundary BLAKE3 provenance fields shared by Markdown `<!-- bolt:v1 ... -->`
+/// comments and RFC 5322 `X-Bolt-*` email headers.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ForgeComment {
+pub struct ExpectedProvenance {
     pub commit_b3: B3Digest,
     pub tree_b3: B3Digest,
     pub parent_b3s: Vec<B3Digest>,
+}
+
+/// Parsed fields of a `<!-- bolt:v1 ... -->` hidden PR comment.
+pub type ForgeComment = ExpectedProvenance;
+
+/// Parsed RFC 5322 `X-Bolt-*` headers from an email / `git format-patch` header block.
+pub type PatchHeaders = ExpectedProvenance;
+
+fn check_expected(
+    actual: &VerifiedProvenance,
+    expected: &ExpectedProvenance,
+    tree_label: &str,
+    commit_label: &str,
+    parents_label: &str,
+    tree_only: bool,
+) -> Result<(), String> {
+    if actual.tree_b3 != expected.tree_b3 {
+        return Err(format!("{tree_label} mismatch: expected {}, got {}", to_hex(&expected.tree_b3), to_hex(&actual.tree_b3)));
+    }
+    if !tree_only {
+        if actual.commit_b3 != expected.commit_b3 {
+            return Err(format!("{commit_label} mismatch: expected {}, got {}", to_hex(&expected.commit_b3), to_hex(&actual.commit_b3)));
+        }
+        if actual.parent_b3s != expected.parent_b3s {
+            return Err(format!("{parents_label} mismatch"));
+        }
+    }
+    Ok(())
 }
 
 /// Extract and strictly validate the `<!-- bolt:v1 ... -->` comment from Markdown text.
@@ -128,40 +157,18 @@ pub fn parse_forge_comment(markdown: &str) -> Result<ForgeComment, String> {
         let mut tree_b3: Option<B3Digest> = None;
         let mut parent_b3s: Option<Vec<B3Digest>> = None;
         for tok in body.split_whitespace() {
-            let Some((k, v)) = tok.split_once('=') else {
-                return Err(format!("malformed bolt:v1 token {tok:?}"));
-            };
+            let (k, v) = tok.split_once('=').ok_or_else(|| format!("malformed bolt:v1 token {tok:?}"))?;
             match k {
-                "commit" => {
-                    if commit_b3.is_some() {
-                        return Err("duplicate commit= field in bolt:v1 comment".into());
-                    }
-                    commit_b3 = Some(decode_lower_hex::<32>(v)?);
-                }
-                "tree" => {
-                    if tree_b3.is_some() {
-                        return Err("duplicate tree= field in bolt:v1 comment".into());
-                    }
-                    tree_b3 = Some(decode_lower_hex::<32>(v)?);
-                }
+                "commit" => set_once(&mut commit_b3, decode_lower_hex::<32>(v)?, "duplicate commit= field in bolt:v1 comment")?,
+                "tree" => set_once(&mut tree_b3, decode_lower_hex::<32>(v)?, "duplicate tree= field in bolt:v1 comment")?,
                 "parents" => {
-                    if parent_b3s.is_some() {
-                        return Err("duplicate parents= field in bolt:v1 comment".into());
-                    }
-                    if v == "none" {
-                        parent_b3s = Some(Vec::new());
-                    } else {
-                        let mut ps = Vec::new();
-                        for part in v.split(',') {
-                            ps.push(decode_lower_hex::<32>(part)?);
-                        }
-                        parent_b3s = Some(ps);
-                    }
+                    let ps = if v == "none" { Vec::new() } else { v.split(',').map(decode_lower_hex::<32>).collect::<Result<Vec<_>, _>>()? };
+                    set_once(&mut parent_b3s, ps, "duplicate parents= field in bolt:v1 comment")?;
                 }
                 other => return Err(format!("unknown bolt:v1 field {other:?}")),
             }
         }
-        let parsed = ForgeComment {
+        let parsed = ExpectedProvenance {
             commit_b3: commit_b3.ok_or("missing commit= field in bolt:v1 comment")?,
             tree_b3: tree_b3.ok_or("missing tree= field in bolt:v1 comment")?,
             parent_b3s: parent_b3s.ok_or("missing parents= field in bolt:v1 comment")?,
@@ -177,22 +184,19 @@ pub fn parse_forge_comment(markdown: &str) -> Result<ForgeComment, String> {
     found.ok_or_else(|| "no `<!-- bolt:v1 ... -->` comment found".into())
 }
 
+fn set_once<T>(slot: &mut Option<T>, val: T, dup_err: &str) -> Result<(), String> {
+    if slot.is_some() {
+        return Err(dup_err.into());
+    }
+    *slot = Some(val);
+    Ok(())
+}
+
 /// Verify a commit's provenance against a parsed `ForgeComment`.
 /// When `tree_only` is true (e.g., verifying a GitHub Squash & Merge commit whose
 /// commit/parents were synthesized by the forge), only `tree_b3` is required to match.
 pub fn check_forge_comment(actual: &VerifiedProvenance, expected: &ForgeComment, tree_only: bool) -> Result<(), String> {
-    if actual.tree_b3 != expected.tree_b3 {
-        return Err(format!("bolt:v1 tree mismatch: expected {}, got {}", to_hex(&expected.tree_b3), to_hex(&actual.tree_b3)));
-    }
-    if !tree_only {
-        if actual.commit_b3 != expected.commit_b3 {
-            return Err(format!("bolt:v1 commit mismatch: expected {}, got {}", to_hex(&expected.commit_b3), to_hex(&actual.commit_b3)));
-        }
-        if actual.parent_b3s != expected.parent_b3s {
-            return Err("bolt:v1 parent digest list mismatch".into());
-        }
-    }
-    Ok(())
+    check_expected(actual, expected, "bolt:v1 tree", "bolt:v1 commit", "bolt:v1 parent digest list", tree_only)
 }
 
 /// Format RFC 5322 email headers (`X-Bolt-*`) for `git format-patch` / mailing-list patches.
@@ -203,14 +207,6 @@ pub fn format_patch_headers(p: &VerifiedProvenance) -> String {
         out.push_str(&format!("X-Bolt-Parent: blake3 {}\n", to_hex(pd)));
     }
     out
-}
-
-/// Parsed RFC 5322 `X-Bolt-*` headers from an email / `git format-patch` header block.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PatchHeaders {
-    pub commit_b3: B3Digest,
-    pub tree_b3: B3Digest,
-    pub parent_b3s: Vec<B3Digest>,
 }
 
 /// Parse RFC 5322 `X-Bolt-*` headers strictly from the email header section
@@ -237,17 +233,11 @@ pub fn parse_patch_headers(mbox: &str) -> Result<PatchHeaders, String> {
             }
             version_seen = true;
         } else if name.eq_ignore_ascii_case("X-Bolt-Commit") {
-            if commit_b3.is_some() {
-                return Err("duplicate X-Bolt-Commit header".into());
-            }
             let hex = v.strip_prefix("blake3 ").ok_or("X-Bolt-Commit must start with `blake3 `")?;
-            commit_b3 = Some(decode_lower_hex::<32>(hex)?);
+            set_once(&mut commit_b3, decode_lower_hex::<32>(hex)?, "duplicate X-Bolt-Commit header")?;
         } else if name.eq_ignore_ascii_case("X-Bolt-Tree") {
-            if tree_b3.is_some() {
-                return Err("duplicate X-Bolt-Tree header".into());
-            }
             let hex = v.strip_prefix("blake3 ").ok_or("X-Bolt-Tree must start with `blake3 `")?;
-            tree_b3 = Some(decode_lower_hex::<32>(hex)?);
+            set_once(&mut tree_b3, decode_lower_hex::<32>(hex)?, "duplicate X-Bolt-Tree header")?;
         } else if name.eq_ignore_ascii_case("X-Bolt-Parent") {
             let hex = v.strip_prefix("blake3 ").ok_or("X-Bolt-Parent must start with `blake3 `")?;
             parent_b3s.push(decode_lower_hex::<32>(hex)?);
@@ -257,23 +247,12 @@ pub fn parse_patch_headers(mbox: &str) -> Result<PatchHeaders, String> {
     if !version_seen {
         return Err("missing X-Bolt-Version: 1 header".into());
     }
-    Ok(PatchHeaders { commit_b3: commit_b3.ok_or("missing X-Bolt-Commit header")?, tree_b3: tree_b3.ok_or("missing X-Bolt-Tree header")?, parent_b3s })
+    Ok(ExpectedProvenance { commit_b3: commit_b3.ok_or("missing X-Bolt-Commit header")?, tree_b3: tree_b3.ok_or("missing X-Bolt-Tree header")?, parent_b3s })
 }
 
 /// Verify a commit's provenance against parsed `X-Bolt-*` email headers.
 pub fn check_patch_headers(actual: &VerifiedProvenance, expected: &PatchHeaders, tree_only: bool) -> Result<(), String> {
-    if actual.tree_b3 != expected.tree_b3 {
-        return Err(format!("X-Bolt-Tree mismatch: expected {}, got {}", to_hex(&expected.tree_b3), to_hex(&actual.tree_b3)));
-    }
-    if !tree_only {
-        if actual.commit_b3 != expected.commit_b3 {
-            return Err(format!("X-Bolt-Commit mismatch: expected {}, got {}", to_hex(&expected.commit_b3), to_hex(&actual.commit_b3)));
-        }
-        if actual.parent_b3s != expected.parent_b3s {
-            return Err("X-Bolt-Parent list mismatch".into());
-        }
-    }
-    Ok(())
+    check_expected(actual, expected, "X-Bolt-Tree", "X-Bolt-Commit", "X-Bolt-Parent list", tree_only)
 }
 
 /// Build a digest-bound tag name `<tag>+blake3-<64-hex>` (valid Git tag & SemVer build metadata).
