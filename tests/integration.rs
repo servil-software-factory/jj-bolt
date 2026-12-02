@@ -155,7 +155,7 @@ fn team_interop_stack_back_to_back_push_and_zero_divergence_fetch() {
     // Verify upstream has 4 commits, ALL 4 carrying valid BLAKE3 headers & passing `git-bolt fsck`!
     let mut up_repo = GitRepo::open(Some(&up)).unwrap();
     let fsck_msg = fsck_repo(&mut up_repo).expect("upstream git-bolt fsck must pass cleanly");
-    assert!(fsck_msg.contains("1 carrying BLAKE3 headers"), "unexpected fsck: {fsck_msg}");
+    assert!(fsck_msg.contains("1 carrying tip(s); 4 carrying commit(s) verified"), "unexpected fsck: {fsck_msg}");
 
     let rev_out = run_git(&up, &bob_home, &["rev-list", "--reverse", "refs/heads/main"]);
     let revs: Vec<String> = String::from_utf8_lossy(&rev_out.stdout).lines().map(str::to_owned).collect();
@@ -266,7 +266,7 @@ fn non_colocated_jj_repo_and_strict_policy_and_disable() {
 
     let mut up_repo = GitRepo::open(Some(&up)).unwrap();
     let fsck_msg = fsck_repo(&mut up_repo).unwrap();
-    assert!(fsck_msg.contains("1 carrying BLAKE3 headers"));
+    assert!(fsck_msg.contains("1 carrying tip(s); 2 carrying commit(s) verified"), "unexpected fsck: {fsck_msg}");
 
     // Enable `bolt.missing = error` via `jj-bolt policy` in non-colocated repo!
     let pol = run_jj_bolt_raw(&bob, &home, &["policy", "--missing", "error", "--local"]);

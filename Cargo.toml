@@ -20,7 +20,7 @@ name = "jj-bolt-git"
 path = "src/bin/jj-bolt-git.rs"
 
 [dependencies]
-git-bolt = { git = "https://github.com/servil-software-factory/git-bolt.git", rev = "57d707943a6e4e2f45fdc0225ca1b1eb4be5ac3b" }
+git-bolt = { git = "https://github.com/servil-software-factory/git-bolt.git", rev = "25f2c40508d87b83d6354f7746cd8763ef5a423d" }
 
 [profile.test]
 opt-level = 3

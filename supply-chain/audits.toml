@@ -27,3 +27,9 @@ who = "Devon Jonte <devonjonte@users.noreply.github.com>"
 criteria = "agent-safe-to-deploy"
 version = "0.12.0+45a23f074c045ba970b00cd1a96d568fee8f7138"
 notes = "Line-by-line audit of zero-unsafe build/version metadata crate matching servil-software-factory/BLAKE3@45a23f074c045ba970b00cd1a96d568fee8f7138 (also audited in servil-software-factory/git-bolt and git-bolt-app)."
+
+[[audits.git-bolt]]
+who = "John Servil <johnservil@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+version = "1.0.0+dev@git:25f2c40508d87b83d6354f7746cd8763ef5a423d"
+notes = "First-party Servil Software Factory crate (#![forbid(unsafe_code)], zero deps beyond blake3-servil-core). Audited through git-bolt 1.0.0 security rounds 1-3 (all A1-A14/C4/I3/I6/I7/I8 closed), Chapter 1 audit (#63, f4dbd99d), and Simplicity Pass (#64, 25f2c405; 50/50 tests, 7/7 planted-fault controls, Lean 4 spec conformance)."
