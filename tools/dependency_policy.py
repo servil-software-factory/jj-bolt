@@ -200,8 +200,8 @@ def a_disallowed_licence(stage):
     edit(stage / "repo" / "deny.toml", r'^    "MIT",\n    "Apache-2\.0",\n    "TGPPL-1\.0",\n', "")
 
 
-def a_disallowed_git_source(stage):
-    edit(stage / "repo" / "deny.toml", r'^allow-git = \[.*\]\n', "allow-git = []\n")
+def a_disallowed_source(stage):
+    edit(stage / "repo" / "deny.toml", r'^allow-registry = \[.*\]\n', "allow-registry = []\n")
 
 
 def a_crate_taken_by_path(stage):
@@ -246,7 +246,7 @@ def unreadable_yank_status(stage):
 CONTROLS = [
     ("a version with a security advisory (bytes 1.11.0, RUSTSEC-2026-0007)", a_vulnerable_version, ["advisories"]),
     ("a licence outside the list (all allowed licences removed from deny.toml)", a_disallowed_licence, ["licenses"]),
-    ("a Git dependency outside allow-git", a_disallowed_git_source, ["sources"]),
+    ("a registry outside allow-registry", a_disallowed_source, ["sources"]),
     ("a crate copied into the checkout and taken by path", a_crate_taken_by_path, ["by path"]),
     ("a dev-only GPL crate outside the workspace (tests include-dev)", a_dev_only_gpl_crate_outside, ["by path", "licenses"]),
     ("a shipped crate with all audit evidence stripped (blake3-servil-core)", an_unaudited_crate, ["audits"]),
