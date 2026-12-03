@@ -20,7 +20,7 @@ name = "jj-bolt-git"
 path = "src/bin/jj-bolt-git.rs"
 
 [dependencies]
-git-bolt = "1.1.0"
+git-bolt = "1.2.0"
 
 [profile.test]
 opt-level = 3
