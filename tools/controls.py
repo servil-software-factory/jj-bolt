@@ -32,8 +32,8 @@ FAULTS = [
     (
         "skip_push_stamping",
         "src/shim.rs",
-        "                    let stamped_oid = add_blake3_headers_to_commit(&mut repo, &target_oid)?;",
-        "                    let stamped_oid = target_oid;",
+        "            let stamped_oid = add_blake3_headers_to_commit(&mut repo, &target_oid)?;",
+        "            let stamped_oid = target_oid;",
     ),
     (
         "skip_id_verification",

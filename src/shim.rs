@@ -19,7 +19,7 @@
 //!   updates and deletion-only pushes, and rewrites porcelain output cleanly.
 
 use crate::state::{BoltState, BoltStateLock};
-use git_bolt::canonical::{ContextKeys, has_gpgsig_header, sanitize_for_tty, split_header_body};
+use git_bolt::canonical::{B3Digest, ContextKeys, has_gpgsig_header, sanitize_for_tty, split_header_body};
 use git_bolt::chain::{ChainErrorKind, CommitClass, VerifySession, add_blake3_headers_to_commit, parse_commit, peel_to_commit, verify_commit_chain_in_session};
 use git_bolt::git::{GitRepo, ObjKind, Oid, ZERO_OID};
 use git_bolt::hex::{decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
@@ -268,16 +268,23 @@ fn passthrough(real_git: &Path, args: &[OsString]) -> i32 {
     }
 }
 
-fn resolve_target_dir(inv: &GitInvocation) -> Option<PathBuf> {
-    if let Some(gd) = &inv.git_dir {
-        return Some(if gd.is_relative() {
-            match &inv.chdir {
+impl GitInvocation {
+    fn joined_git_dir(&self) -> Option<PathBuf> {
+        let gd = self.git_dir.as_ref()?;
+        Some(if gd.is_relative() {
+            match &self.chdir {
                 Some(c) => c.join(gd),
                 None => gd.clone(),
             }
         } else {
             gd.clone()
-        });
+        })
+    }
+}
+
+fn resolve_target_dir(inv: &GitInvocation) -> Option<PathBuf> {
+    if let Some(gd) = inv.joined_git_dir() {
+        return Some(gd);
     }
     if let Some(env_gd) = env::var_os("GIT_DIR")
         && !env_gd.is_empty()
@@ -293,15 +300,7 @@ fn resolve_target_dir(inv: &GitInvocation) -> Option<PathBuf> {
 fn git_cmd_for_inv(real_git: &Path, inv: &GitInvocation) -> Command {
     let mut cmd = Command::new(real_git);
     cmd.arg("--no-replace-objects").env("GIT_NO_REPLACE_OBJECTS", "1").env("GIT_NO_LAZY_FETCH", "1");
-    if let Some(gd) = &inv.git_dir {
-        let resolved = if gd.is_relative() {
-            match &inv.chdir {
-                Some(c) => c.join(gd),
-                None => gd.clone(),
-            }
-        } else {
-            gd.clone()
-        };
+    if let Some(resolved) = inv.joined_git_dir() {
         cmd.arg("--git-dir").arg(resolved);
     } else if let Some(c) = &inv.chdir {
         cmd.arg("-C").arg(c);
@@ -319,21 +318,15 @@ fn is_explicit_sha256_repo(real_git: &Path, inv: &GitInvocation) -> bool {
     }
 }
 
-fn resolve_git_dir_abs(real_git: &Path, inv: &GitInvocation, target_dir: Option<&Path>) -> Option<PathBuf> {
+fn resolve_git_dir_abs(real_git: &Path, inv: &GitInvocation) -> Option<PathBuf> {
+    let target_dir = resolve_target_dir(inv);
     match git_cmd_for_inv(real_git, inv).args(["rev-parse", "--path-format=absolute", "--git-dir"]).output() {
         Ok(o) if o.status.success() => {
             let s = String::from_utf8_lossy(&o.stdout).trim().to_owned();
-            if s.is_empty() { target_dir.map(Path::to_path_buf) } else { Some(PathBuf::from(s)) }
+            if s.is_empty() { target_dir } else { Some(PathBuf::from(s)) }
         }
-        _ => target_dir.map(Path::to_path_buf),
+        _ => target_dir,
     }
-}
-
-/// Open `GitRepo` matching `inv` by resolving the absolute git-dir first so
-/// `safe.bareRepository=explicit` never rejects non-colocated `.jj/repo/store/git` stores (H1).
-fn open_git_repo_for_inv(real_git: &Path, inv: &GitInvocation, target_dir: Option<&Path>) -> Result<GitRepo, String> {
-    let resolved = resolve_git_dir_abs(real_git, inv, target_dir);
-    GitRepo::open(resolved.as_deref().or(target_dir))
 }
 
 /// Verify fetched refs on `jj git fetch` / `jj git clone`; roll back ALL ref
@@ -346,8 +339,7 @@ fn handle_fetch(real_git: &Path, args: &[OsString], inv: &GitInvocation) -> Resu
         return Ok(passthrough(real_git, args));
     }
 
-    let target_dir = resolve_target_dir(inv);
-    let git_dir_abs = resolve_git_dir_abs(real_git, inv, target_dir.as_deref());
+    let git_dir_abs = resolve_git_dir_abs(real_git, inv);
 
     let out = Command::new(real_git)
         .args(args)
@@ -389,7 +381,7 @@ fn handle_fetch(real_git: &Path, args: &[OsString], inv: &GitInvocation) -> Resu
         if verify_targets.is_empty() {
             return Ok(());
         }
-        let mut repo = open_git_repo_for_inv(real_git, inv, target_dir.as_deref())?;
+        let mut repo = GitRepo::open(git_dir_abs.as_deref())?;
         let ctx = ContextKeys::new();
         let missing_policy = load_missing_policy(&repo)?;
         let mut session = VerifySession::new(true);
@@ -415,6 +407,31 @@ fn is_mutated_fetch_line(u: &FetchPorcelainUpdate) -> bool {
     matches!(u.flag, b' ' | b'+' | b'*' | b't' | b'-') && (u.old_oid != u.new_oid)
 }
 
+/// Peel `oid` to a commit and verify its BLAKE3 chain against `pin` in `session`.
+/// Returns `Ok(None)` for an unpinned non-commit target, or `Ok(Some(tip_carries_lines))`.
+pub(crate) fn verify_ref_tip(
+    repo: &mut GitRepo,
+    ctx: &ContextKeys,
+    session: &mut VerifySession,
+    refname: &str,
+    oid: &Oid,
+    pin: Option<&B3Digest>,
+) -> Result<Option<bool>, String> {
+    let commit_oid = match peel_to_commit(repo, oid) {
+        Ok(c) => c,
+        Err(e) if e.kind == ChainErrorKind::NotACommit => {
+            if pin.is_some() {
+                return Err(format!("ref {} pins a BLAKE3 commit digest but target is not a commit", sanitize_for_tty(refname)));
+            }
+            return Ok(None);
+        }
+        Err(e) => return Err(format!("ref {}: {}", sanitize_for_tty(refname), e.message)),
+    };
+    let rep =
+        verify_commit_chain_in_session(repo, ctx, &commit_oid, pin, false, session).map_err(|e| format!("ref {}: {}", sanitize_for_tty(refname), e.message))?;
+    Ok(Some(rep.tip_carries_lines))
+}
+
 fn verify_fetched_ref(
     repo: &mut GitRepo,
     ctx: &ContextKeys,
@@ -425,21 +442,10 @@ fn verify_fetched_ref(
 ) -> Result<(), String> {
     let dst_ref = u.dst_ref_str()?;
     let pin = extract_blake3_pin_from_refname(dst_ref)?;
-    let commit_oid = match peel_to_commit(repo, &u.new_oid) {
-        Ok(c) => c,
-        Err(e) if e.kind == ChainErrorKind::NotACommit => {
-            if pin.is_some() {
-                return Err(format!("ref {} pins a BLAKE3 commit digest but target is not a commit", sanitize_for_tty(dst_ref)));
-            }
-            return Ok(());
-        }
-        Err(e) => return Err(format!("ref {}: {}", sanitize_for_tty(dst_ref), e.message)),
+    let Some(carries) = verify_ref_tip(repo, ctx, session, dst_ref, &u.new_oid, pin.as_ref())? else {
+        return Ok(());
     };
-
-    let rep = verify_commit_chain_in_session(repo, ctx, &commit_oid, pin.as_ref(), false, session)
-        .map_err(|e| format!("ref {}: {}", sanitize_for_tty(dst_ref), e.message))?;
-
-    if !rep.tip_carries_lines && pin.is_none() {
+    if !carries && pin.is_none() {
         match missing_policy {
             MissingPolicy::Ignore => {}
             MissingPolicy::Warn => {
@@ -488,28 +494,25 @@ fn rollback_fetched_refs(real_git: &Path, git_dir: &Path, mutated: &[&FetchPorce
 fn reparent_raw_commit(raw: &[u8], commits_map: &BTreeMap<Oid, Oid>) -> Option<Vec<u8>> {
     let (header_bytes, body_opt) = split_header_body(raw);
     let mut changed = false;
-    let mut new_lines: Vec<Vec<u8>> = Vec::new();
-    for line in header_bytes.split(|&b| b == b'\n') {
+    let mut out = Vec::with_capacity(raw.len());
+    for (idx, line) in header_bytes.split(|&b| b == b'\n').enumerate() {
+        if idx > 0 {
+            out.push(b'\n');
+        }
         if let Some(hex_bytes) = line.strip_prefix(b"parent ")
             && let Ok(hex_str) = std::str::from_utf8(hex_bytes)
             && let Ok(p_oid) = decode_lower_hex::<20>(hex_str)
             && let Some(mapped) = commits_map.get(&p_oid)
         {
-            new_lines.push(format!("parent {}", to_hex(mapped)).into_bytes());
+            out.extend_from_slice(b"parent ");
+            out.extend_from_slice(to_hex(mapped).as_bytes());
             changed = true;
-            continue;
+        } else {
+            out.extend_from_slice(line);
         }
-        new_lines.push(line.to_vec());
     }
     if !changed {
         return None;
-    }
-    let mut out = Vec::with_capacity(raw.len());
-    for (idx, l) in new_lines.iter().enumerate() {
-        if idx > 0 {
-            out.push(b'\n');
-        }
-        out.extend_from_slice(l);
     }
     if let Some(body) = body_opt {
         out.extend_from_slice(b"\n\n");
@@ -657,26 +660,26 @@ fn handle_push(real_git: &Path, args: &[OsString], inv: &GitInvocation) -> Resul
         return Ok(passthrough(real_git, args));
     }
 
-    let target_dir = resolve_target_dir(inv);
-    let mut repo = open_git_repo_for_inv(real_git, inv, target_dir.as_deref())?;
+    let git_dir_abs = resolve_git_dir_abs(real_git, inv);
+    let mut repo = GitRepo::open(git_dir_abs.as_deref())?;
     let ctx = ContextKeys::new();
     let missing_policy = load_missing_policy(&repo)?;
     let remote = extract_push_remote(push_args).unwrap_or_else(|| "origin".to_owned());
 
     let mut leases_by_ref: HashMap<String, Oid> = HashMap::new();
-    let mut refspecs: Vec<(usize, Oid, String)> = Vec::new();
-    let mut has_leases = false;
+    let mut lease_args: Vec<(usize, String, Oid)> = Vec::new();
+    let mut refspecs: Vec<(usize, Oid, String, Vec<Oid>)> = Vec::new();
     for (idx, a) in push_args.iter().enumerate() {
         if let Some(s) = a.to_str() {
             if let Some((dst_ref, oid)) = parse_lease_arg(s) {
                 leases_by_ref.insert(dst_ref.to_owned(), oid);
-                has_leases = true;
+                lease_args.push((idx, dst_ref.to_owned(), oid));
             } else if let Some((tip_oid, dst_ref)) = parse_oid_refspec(s) {
-                refspecs.push((idx, tip_oid, dst_ref.to_owned()));
+                refspecs.push((idx, tip_oid, dst_ref.to_owned(), Vec::new()));
             }
         }
     }
-    if refspecs.is_empty() && !has_leases {
+    if refspecs.is_empty() && leases_by_ref.is_empty() {
         return Ok(passthrough(real_git, args));
     }
 
@@ -696,9 +699,8 @@ fn handle_push(real_git: &Path, args: &[OsString], inv: &GitInvocation) -> Resul
     //    duplicate publication or signature invalidation across multi-bookmark pushes.
     // 2. Scope reparenting strictly to commits unpushed to `remote` or previously
     //    stamped for `remote` (M3), never replacing plain history already on `remote`.
-    let mut chains_by_arg: HashMap<usize, Vec<Oid>> = HashMap::new();
     let mut unpushed_union: HashSet<Oid> = HashSet::new();
-    for &(arg_idx, tip_oid, ref dst_ref) in &refspecs {
+    for &mut (_, tip_oid, ref dst_ref, ref mut chain_slot) in &mut refspecs {
         let mut excludes = Vec::new();
         if let Some(l_oid) = leases_by_ref.get(dst_ref) {
             if repo.object_info(l_oid).is_ok() {
@@ -711,10 +713,8 @@ fn handle_push(real_git: &Path, args: &[OsString], inv: &GitInvocation) -> Resul
             }
         }
         let chain = list_unpushed_commits(real_git, &repo.git_dir, &remote, &tip_oid, &excludes)?;
-        for &c in &chain {
-            unpushed_union.insert(c);
-        }
-        chains_by_arg.insert(arg_idx, chain);
+        unpushed_union.extend(chain.iter().copied());
+        *chain_slot = chain;
     }
 
     // M4: Build parent links within `unpushed_union` and freeze every signed commit
@@ -752,73 +752,66 @@ fn handle_push(real_git: &Path, args: &[OsString], inv: &GitInvocation) -> Resul
     let mut push_verify_session = VerifySession::new(true);
     let mut pushed_refs: HashMap<String, (Oid, Oid)> = HashMap::new();
     let mut warned_shallow = false;
-    let mut new_args: Vec<OsString> = Vec::with_capacity(args.len());
-    new_args.extend_from_slice(&args[..=sub_idx]);
+    let mut new_args: Vec<OsString> = args.to_vec();
 
-    for (arg_idx, a) in push_args.iter().enumerate() {
-        if let Some(s) = a.to_str() {
-            if let Some((dst_ref, lease_oid)) = parse_lease_arg(s) {
-                if let Some(mapped_lease) = state.translate_lease(&remote, dst_ref, &lease_oid) {
-                    new_args.push(OsString::from(format!("--force-with-lease={dst_ref}:{}", to_hex(&mapped_lease))));
-                    continue;
-                }
-            } else if let Some((tip_oid, dst_ref)) = parse_oid_refspec(s) {
-                let chain = chains_by_arg.get(&arg_idx).cloned().unwrap_or_default();
-                for orig_oid in chain {
-                    if frozen_by_signature.contains(&orig_oid) {
-                        continue;
-                    }
-                    if let Some(&cached) = remote_commits.get(&orig_oid)
-                        && repo.object_info(&cached).is_ok()
-                    {
-                        continue;
-                    }
-                    let (kind, raw) = repo.read_object(&orig_oid).map_err(|e| e.message)?;
-                    if kind != ObjKind::Commit {
-                        continue;
-                    }
-                    let parsed = parse_commit(raw.clone()).map_err(|e| e.message)?;
-                    let reparented = reparent_raw_commit(&raw, &remote_commits);
-                    if matches!(parsed.class, CommitClass::Carrying { .. }) && reparented.is_none() {
-                        continue;
-                    }
-                    let target_oid = if let Some(rep_bytes) = reparented { repo.hash_object_write(ObjKind::Commit, &rep_bytes)? } else { orig_oid };
-                    // M2: Check for a `.git/shallow` truncation over plain (pre-bolt) history
-                    // before calling `add_blake3_headers_to_commit`.
-                    if has_plain_shallow_boundary(&mut repo, &target_oid)? {
-                        let msg = format!(
-                            "cannot compute canonical BLAKE3 parent commitment for ref {} past .git/shallow boundary on plain (pre-bolt) history (run `git fetch --unshallow` or wait until upstream carries bolt-* headers)",
-                            sanitize_for_tty(dst_ref)
-                        );
-                        match missing_policy {
-                            MissingPolicy::Error => return Err(format!("{msg} (bolt.missing=error)")),
-                            MissingPolicy::Ignore | MissingPolicy::Warn => {
-                                if !warned_shallow {
-                                    eprintln!("jj-bolt: warning: {msg}; pushing unstamped");
-                                    warned_shallow = true;
-                                }
-                                continue;
-                            }
-                        }
-                    }
-                    let stamped_oid = add_blake3_headers_to_commit(&mut repo, &target_oid)?;
-                    if stamped_oid != orig_oid {
-                        remote_commits.insert(orig_oid, stamped_oid);
-                        state.commits.insert((remote.clone(), orig_oid), stamped_oid);
-                    }
-                }
-                let final_tip = if frozen_by_signature.contains(&tip_oid) { tip_oid } else { remote_commits.get(&tip_oid).copied().unwrap_or(tip_oid) };
-                // M5: verify every stamped tip before pushing so jj-bolt can NEVER publish an invalid chain!
-                if final_tip != tip_oid {
-                    verify_commit_chain_in_session(&mut repo, &ctx, &final_tip, None, false, &mut push_verify_session)
-                        .map_err(|e| format!("ref {} failed pre-push BLAKE3 self-check: {}", sanitize_for_tty(dst_ref), e.message))?;
-                }
-                pushed_refs.insert(dst_ref.to_owned(), (tip_oid, final_tip));
-                new_args.push(OsString::from(format!("{}:{dst_ref}", to_hex(&final_tip))));
+    for (arg_idx, dst_ref, lease_oid) in lease_args {
+        if let Some(mapped_lease) = state.translate_lease(&remote, &dst_ref, &lease_oid) {
+            new_args[sub_idx + 1 + arg_idx] = OsString::from(format!("--force-with-lease={dst_ref}:{}", to_hex(&mapped_lease)));
+        }
+    }
+
+    for (arg_idx, tip_oid, dst_ref, chain) in refspecs {
+        for orig_oid in chain {
+            if frozen_by_signature.contains(&orig_oid) {
                 continue;
             }
+            if let Some(&cached) = remote_commits.get(&orig_oid)
+                && repo.object_info(&cached).is_ok()
+            {
+                continue;
+            }
+            let (kind, raw) = repo.read_object(&orig_oid).map_err(|e| e.message)?;
+            if kind != ObjKind::Commit {
+                continue;
+            }
+            let parsed = parse_commit(raw.clone()).map_err(|e| e.message)?;
+            let reparented = reparent_raw_commit(&raw, &remote_commits);
+            if matches!(parsed.class, CommitClass::Carrying { .. }) && reparented.is_none() {
+                continue;
+            }
+            let target_oid = if let Some(rep_bytes) = reparented { repo.hash_object_write(ObjKind::Commit, &rep_bytes)? } else { orig_oid };
+            // M2: Check for a `.git/shallow` truncation over plain (pre-bolt) history
+            // before calling `add_blake3_headers_to_commit`.
+            if has_plain_shallow_boundary(&mut repo, &target_oid)? {
+                let msg = format!(
+                    "cannot compute canonical BLAKE3 parent commitment for ref {} past .git/shallow boundary on plain (pre-bolt) history (run `git fetch --unshallow` or wait until upstream carries bolt-* headers)",
+                    sanitize_for_tty(&dst_ref)
+                );
+                match missing_policy {
+                    MissingPolicy::Error => return Err(format!("{msg} (bolt.missing=error)")),
+                    MissingPolicy::Ignore | MissingPolicy::Warn => {
+                        if !warned_shallow {
+                            eprintln!("jj-bolt: warning: {msg}; pushing unstamped");
+                            warned_shallow = true;
+                        }
+                        continue;
+                    }
+                }
+            }
+            let stamped_oid = add_blake3_headers_to_commit(&mut repo, &target_oid)?;
+            if stamped_oid != orig_oid {
+                remote_commits.insert(orig_oid, stamped_oid);
+                state.commits.insert((remote.clone(), orig_oid), stamped_oid);
+            }
         }
-        new_args.push(a.clone());
+        let final_tip = if frozen_by_signature.contains(&tip_oid) { tip_oid } else { remote_commits.get(&tip_oid).copied().unwrap_or(tip_oid) };
+        // M5: verify every stamped tip before pushing so jj-bolt can NEVER publish an invalid chain!
+        if final_tip != tip_oid {
+            verify_commit_chain_in_session(&mut repo, &ctx, &final_tip, None, false, &mut push_verify_session)
+                .map_err(|e| format!("ref {} failed pre-push BLAKE3 self-check: {}", sanitize_for_tty(&dst_ref), e.message))?;
+        }
+        new_args[sub_idx + 1 + arg_idx] = OsString::from(format!("{}:{dst_ref}", to_hex(&final_tip)));
+        pushed_refs.insert(dst_ref, (tip_oid, final_tip));
     }
 
     let out = Command::new(real_git)
@@ -864,34 +857,28 @@ pub fn process_push_porcelain(stdout: &[u8], pushed_refs: &HashMap<String, (Oid,
     let mut deleted = HashSet::new();
     let mut out = String::with_capacity(text.len());
     for line in text.split_inclusive('\n') {
-        let trimmed_nl = line.strip_suffix('\n').unwrap_or(line);
-        let has_nl = line.ends_with('\n');
-        let mut rewritten: Option<String> = None;
-        if let Some((flag_s, rest)) = trimmed_nl.split_once('\t')
+        if let Some((flag_s, rest)) = line.split_once('\t')
             && flag_s.len() == 1
             && let Some((refspec, tail)) = rest.split_once('\t')
             && let Some((src, dst)) = refspec.split_once(':')
         {
-            let flag = flag_s.chars().next().unwrap_or('!');
-            if matches!(flag, ' ' | '+' | '*' | '=') {
-                succeeded.insert(dst.to_owned());
-            } else if flag == '-' {
-                deleted.insert(dst.to_owned());
+            match flag_s.as_bytes()[0] {
+                b' ' | b'+' | b'*' | b'=' => {
+                    succeeded.insert(dst.to_owned());
+                }
+                b'-' => {
+                    deleted.insert(dst.to_owned());
+                }
+                _ => {}
             }
             if let Some((orig, stamped)) = pushed_refs.get(dst)
                 && src == to_hex(stamped)
             {
-                rewritten = Some(format!("{flag_s}\t{}:{dst}\t{tail}", to_hex(orig)));
+                out.push_str(&format!("{flag_s}\t{}:{dst}\t{tail}", to_hex(orig)));
+                continue;
             }
         }
-        if let Some(r) = rewritten {
-            out.push_str(&r);
-        } else {
-            out.push_str(trimmed_nl);
-        }
-        if has_nl {
-            out.push('\n');
-        }
+        out.push_str(line);
     }
     (out.into_bytes(), succeeded, deleted)
 }

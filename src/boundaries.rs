@@ -56,36 +56,47 @@ pub fn format_forge_comment(p: &VerifiedProvenance) -> String {
     format!("<!-- bolt:v1 commit={} tree={} parents={} -->", to_hex(&p.commit_b3), to_hex(&p.tree_b3), parents)
 }
 
+/// Scan every HTML comment in `markdown`, failing closed on any unterminated comment
+/// and returning `(start, end_exclusive, bolt_body)` for each recognized `bolt:v1` comment.
+fn scan_bolt_comments<'a>(markdown: &'a str, err_ctx: &str) -> Result<Vec<(usize, usize, &'a str)>, String> {
+    let mut found = Vec::new();
+    let mut offset = 0usize;
+    while let Some(rel) = markdown[offset..].find("<!--") {
+        let start = offset + rel;
+        let after_start = start + 4;
+        let Some(end_rel) = markdown[after_start..].find("-->") else {
+            return Err(format!("unterminated HTML comment while {err_ctx}"));
+        };
+        let inner = markdown[after_start..after_start + end_rel].trim();
+        let end = after_start + end_rel + 3;
+        if let Some(body) = inner.strip_prefix("bolt:v1")
+            && (body.is_empty() || body.starts_with(char::is_whitespace))
+        {
+            found.push((start, end, body));
+        }
+        offset = end;
+    }
+    Ok(found)
+}
+
 /// Idempotently insert or replace the `<!-- bolt:v1 ... -->` comment in an existing
 /// Markdown PR body while leaving unrelated HTML comments untouched.
 /// Fails closed if the Markdown contains an unterminated HTML comment.
 pub fn upsert_forge_comment(markdown: &str, p: &VerifiedProvenance) -> Result<String, String> {
+    let comments = scan_bolt_comments(markdown, "upserting bolt:v1 metadata")?;
     let replacement = format_forge_comment(p);
     let mut out = String::with_capacity(markdown.len() + replacement.len() + 2);
-    let mut rest = markdown;
-    let mut replaced_once = false;
-
-    while let Some(start) = rest.find("<!--") {
-        let after_start = &rest[start + 4..];
-        let Some(end) = after_start.find("-->") else {
-            return Err("unterminated HTML comment while upserting bolt:v1 metadata".into());
-        };
-        let inner = after_start[..end].trim();
-        let is_bolt = inner.strip_prefix("bolt:v1").is_some_and(|b| b.is_empty() || b.starts_with(char::is_whitespace));
-        out.push_str(&rest[..start]);
-        if is_bolt {
-            if !replaced_once {
-                out.push_str(&replacement);
-                replaced_once = true;
-            }
-        } else {
-            out.push_str(&rest[start..start + 4 + end + 3]);
+    let mut cursor = 0usize;
+    for (idx, &(start, end, _)) in comments.iter().enumerate() {
+        out.push_str(&markdown[cursor..start]);
+        if idx == 0 {
+            out.push_str(&replacement);
         }
-        rest = &after_start[end + 3..];
+        cursor = end;
     }
-    out.push_str(rest);
+    out.push_str(&markdown[cursor..]);
 
-    if !replaced_once {
+    if comments.is_empty() {
         if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');
         }
@@ -139,20 +150,7 @@ fn check_expected(
 /// Fails closed if absent, malformed, or if multiple conflicting comments exist.
 pub fn parse_forge_comment(markdown: &str) -> Result<ForgeComment, String> {
     let mut found: Option<ForgeComment> = None;
-    let mut rest = markdown;
-    while let Some(start) = rest.find("<!--") {
-        let after_start = &rest[start + 4..];
-        let Some(end) = after_start.find("-->") else {
-            return Err("unterminated HTML comment while scanning for bolt:v1 metadata".into());
-        };
-        let inner = after_start[..end].trim();
-        rest = &after_start[end + 3..];
-        let Some(body) = inner.strip_prefix("bolt:v1") else {
-            continue;
-        };
-        if !body.is_empty() && !body.starts_with(char::is_whitespace) {
-            continue;
-        }
+    for (_, _, body) in scan_bolt_comments(markdown, "scanning for bolt:v1 metadata")? {
         let mut commit_b3: Option<B3Digest> = None;
         let mut tree_b3: Option<B3Digest> = None;
         let mut parent_b3s: Option<Vec<B3Digest>> = None;

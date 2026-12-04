@@ -69,38 +69,41 @@ impl BoltState {
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            if let Some(rest) = line.strip_prefix("rcommit ") {
-                let (orig_s, after1) = rest.split_once(' ').ok_or_else(|| format!("jj-bolt-state line {}: malformed rcommit", idx + 1))?;
-                let (stamped_s, remote) = after1.split_once(' ').ok_or_else(|| format!("jj-bolt-state line {}: malformed rcommit", idx + 1))?;
-                if remote.is_empty() || remote.contains(' ') {
-                    return Err(format!("jj-bolt-state line {}: invalid remote name", idx + 1));
+            let err = |msg: &str| format!("jj-bolt-state line {}: {msg}", idx + 1);
+            let decode_pair = |a: &str, b: &str| -> Result<(Oid, Oid), String> {
+                Ok((decode_lower_hex::<20>(a).map_err(|e| err(&e))?, decode_lower_hex::<20>(b).map_err(|e| err(&e))?))
+            };
+            let (kind, rest) = line.split_once(' ').ok_or_else(|| err("unknown record kind"))?;
+            match kind {
+                "rcommit" => {
+                    let (orig_s, after1) = rest.split_once(' ').ok_or_else(|| err("malformed rcommit"))?;
+                    let (stamped_s, remote) = after1.split_once(' ').ok_or_else(|| err("malformed rcommit"))?;
+                    if remote.is_empty() || remote.contains(' ') {
+                        return Err(err("invalid remote name"));
+                    }
+                    let (orig, stamped) = decode_pair(orig_s, stamped_s)?;
+                    st.commits.insert((remote.to_owned(), orig), stamped);
                 }
-                let orig = decode_lower_hex::<20>(orig_s).map_err(|e| format!("jj-bolt-state line {}: {e}", idx + 1))?;
-                let stamped = decode_lower_hex::<20>(stamped_s).map_err(|e| format!("jj-bolt-state line {}: {e}", idx + 1))?;
-                st.commits.insert((remote.to_owned(), orig), stamped);
-            } else if let Some(rest) = line.strip_prefix("commit ") {
-                // Legacy unscoped `commit <orig> <stamped>` lines from older jj-bolt versions:
-                // validate syntax, then ignore rather than applying across arbitrary remotes (M3).
-                let mut parts = rest.split(' ');
-                let orig_s = parts.next().ok_or_else(|| format!("jj-bolt-state line {}: missing orig OID", idx + 1))?;
-                let stamped_s = parts.next().ok_or_else(|| format!("jj-bolt-state line {}: missing stamped OID", idx + 1))?;
-                if parts.next().is_some() {
-                    return Err(format!("jj-bolt-state line {}: unexpected extra field", idx + 1));
+                "commit" => {
+                    // Legacy unscoped `commit <orig> <stamped>` lines from older jj-bolt versions:
+                    // validate syntax, then ignore rather than applying across arbitrary remotes (M3).
+                    let (orig_s, stamped_s) = rest.split_once(' ').ok_or_else(|| err("missing stamped OID"))?;
+                    if stamped_s.contains(' ') {
+                        return Err(err("unexpected extra field"));
+                    }
+                    let _ = decode_pair(orig_s, stamped_s)?;
                 }
-                let _ = decode_lower_hex::<20>(orig_s).map_err(|e| format!("jj-bolt-state line {}: {e}", idx + 1))?;
-                let _ = decode_lower_hex::<20>(stamped_s).map_err(|e| format!("jj-bolt-state line {}: {e}", idx + 1))?;
-            } else if let Some(rest) = line.strip_prefix("lease ") {
-                let (orig_s, after1) = rest.split_once(' ').ok_or_else(|| format!("jj-bolt-state line {}: malformed lease", idx + 1))?;
-                let (stamped_s, after2) = after1.split_once(' ').ok_or_else(|| format!("jj-bolt-state line {}: malformed lease", idx + 1))?;
-                let (remote, dst_ref) = after2.split_once(' ').ok_or_else(|| format!("jj-bolt-state line {}: malformed lease", idx + 1))?;
-                if remote.is_empty() || dst_ref.is_empty() {
-                    return Err(format!("jj-bolt-state line {}: empty remote or refname", idx + 1));
+                "lease" => {
+                    let (orig_s, after1) = rest.split_once(' ').ok_or_else(|| err("malformed lease"))?;
+                    let (stamped_s, after2) = after1.split_once(' ').ok_or_else(|| err("malformed lease"))?;
+                    let (remote, dst_ref) = after2.split_once(' ').ok_or_else(|| err("malformed lease"))?;
+                    if remote.is_empty() || dst_ref.is_empty() {
+                        return Err(err("empty remote or refname"));
+                    }
+                    let (orig, stamped) = decode_pair(orig_s, stamped_s)?;
+                    st.leases.insert((remote.to_owned(), dst_ref.to_owned()), (orig, stamped));
                 }
-                let orig = decode_lower_hex::<20>(orig_s).map_err(|e| format!("jj-bolt-state line {}: {e}", idx + 1))?;
-                let stamped = decode_lower_hex::<20>(stamped_s).map_err(|e| format!("jj-bolt-state line {}: {e}", idx + 1))?;
-                st.leases.insert((remote.to_owned(), dst_ref.to_owned()), (orig, stamped));
-            } else {
-                return Err(format!("jj-bolt-state line {}: unknown record kind", idx + 1));
+                _ => return Err(err("unknown record kind")),
             }
         }
         Ok(st)

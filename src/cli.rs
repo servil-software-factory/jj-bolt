@@ -8,10 +8,9 @@ use crate::boundaries::{
     check_forge_comment, check_patch_headers, format_bound_tag, format_forge_comment, format_patch_headers, format_release_meta, parse_forge_comment,
     parse_patch_headers, upsert_forge_comment, verify_provenance,
 };
-use crate::shim::MissingPolicy;
-use crate::shim::load_missing_policy;
+use crate::shim::{MissingPolicy, load_missing_policy, verify_ref_tip};
 use git_bolt::canonical::{ContextKeys, sanitize_for_tty};
-use git_bolt::chain::{ChainErrorKind, VerifySession, peel_to_commit, verify_commit_chain_in_session};
+use git_bolt::chain::{VerifySession, verify_commit_chain_in_session};
 use git_bolt::git::GitRepo;
 use git_bolt::hex::{agree, decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
 use git_bolt::hooks::{check_revision, set_missing_policy};
@@ -175,63 +174,44 @@ fn resolve_jj_rev(rev: &str) -> Result<String, String> {
     Ok(rev.to_owned())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ConfigScope {
-    User,
-    Repo,
-}
-
-impl ConfigScope {
-    fn jj_flag(self) -> &'static str {
-        match self {
-            Self::User => "--user",
-            Self::Repo => "--repo",
-        }
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::User => "user",
-            Self::Repo => "repo",
-        }
-    }
-}
-
-fn set_if_absent_managed(scope: ConfigScope, key: &str, value: &str, sentinel: &str) -> Result<(), String> {
-    let f = scope.jj_flag();
-    if jj_config_get_in_scope(f, key).is_none() {
-        jj_cmd(&["config", "set", f, key, value])?;
-        let _ = jj_cmd(&["config", "set", f, sentinel, "true"]);
+fn set_if_absent_managed(scope_flag: &str, key: &str, value: &str, sentinel: &str) -> Result<(), String> {
+    if jj_config_get_in_scope(scope_flag, key).is_none() {
+        jj_cmd(&["config", "set", scope_flag, key, value])?;
+        let _ = jj_cmd(&["config", "set", scope_flag, sentinel, "true"]);
     }
     Ok(())
 }
 
-fn unset_if_managed(scope: ConfigScope, key: &str, sentinel: &str) {
-    let f = scope.jj_flag();
-    if jj_config_get_in_scope(f, sentinel).is_some() {
-        let _ = jj_cmd(&["config", "unset", f, key]);
-        let _ = jj_cmd(&["config", "unset", f, sentinel]);
+fn unset_if_managed(scope_flag: &str, key: &str, sentinel: &str) {
+    if jj_config_get_in_scope(scope_flag, sentinel).is_some() {
+        let _ = jj_cmd(&["config", "unset", scope_flag, key]);
+        let _ = jj_cmd(&["config", "unset", scope_flag, sentinel]);
     }
 }
 
-fn cmd_enable(args: &[String]) -> Result<i32, String> {
-    let mut scope = ConfigScope::User;
+fn parse_scope_and_preflight(args: &[String], allow_template: bool, cmd: &str, expected: &str) -> Result<(&'static str, bool), String> {
+    let mut scope_flag = "--user";
     let mut with_template = false;
     for a in args {
         match a.as_str() {
-            "--user" | "--global" => scope = ConfigScope::User,
-            "--repo" | "--local" => scope = ConfigScope::Repo,
-            "--with-template" => with_template = true,
-            other => return Err(format!("unknown option for enable: {other} (expected --user, --repo, or --with-template)")),
+            "--user" | "--global" => scope_flag = "--user",
+            "--repo" | "--local" => scope_flag = "--repo",
+            "--with-template" if allow_template => with_template = true,
+            other => return Err(format!("unknown option for {cmd}: {other} (expected {expected})")),
         }
     }
-    let shim = resolve_shim_path();
     let _ = jj_cmd(&["--version"])?;
-    if scope == ConfigScope::Repo {
+    // L3: `--repo` outside a repository must fail clearly instead of reporting success.
+    if scope_flag == "--repo" {
         let _ = find_jj_git_root()?;
     }
+    Ok((scope_flag, with_template))
+}
 
-    let sf = scope.jj_flag();
+fn cmd_enable(args: &[String]) -> Result<i32, String> {
+    let (sf, with_template) = parse_scope_and_preflight(args, true, "enable", "--user, --repo, or --with-template")?;
+    let shim = resolve_shim_path();
+
     if let Some(prev_git) = jj_config_get_in_scope(sf, "git.executable-path") {
         let prev_unq = unquote_toml_string(&prev_git);
         if !prev_unq.is_empty() && prev_unq != "git" && !prev_unq.ends_with("jj-bolt-git") {
@@ -239,34 +219,21 @@ fn cmd_enable(args: &[String]) -> Result<i32, String> {
         }
     }
     jj_cmd(&["config", "set", sf, "git.executable-path", &shim])?;
-    set_if_absent_managed(scope, "aliases.bolt", "[\"util\", \"exec\", \"--\", \"jj-bolt\"]", "jj-bolt.managed-alias")?;
+    set_if_absent_managed(sf, "aliases.bolt", "[\"util\", \"exec\", \"--\", \"jj-bolt\"]", "jj-bolt.managed-alias")?;
 
     if with_template {
         jj_cmd(&["config", "set", sf, "template-aliases.'bolt_badge(c)'", BOLT_BADGE_ALIAS])?;
-        set_if_absent_managed(scope, "templates.log", BOLT_LOG_TEMPLATE, "jj-bolt.managed-log-template")?;
+        set_if_absent_managed(sf, "templates.log", BOLT_LOG_TEMPLATE, "jj-bolt.managed-log-template")?;
     }
 
     let tmpl_note = if with_template { ", bolt_badge template installed" } else { "" };
-    println!("Enabled jj-bolt ({} jj config: git.executable-path = {shim:?}{tmpl_note}; no Git 2.56 required).", scope.label());
+    println!("Enabled jj-bolt ({} jj config: git.executable-path = {shim:?}{tmpl_note}; no Git 2.56 required).", sf.trim_start_matches('-'));
     Ok(0)
 }
 
 fn cmd_disable(args: &[String]) -> Result<i32, String> {
-    let mut scope = ConfigScope::User;
-    for a in args {
-        match a.as_str() {
-            "--user" | "--global" => scope = ConfigScope::User,
-            "--repo" | "--local" => scope = ConfigScope::Repo,
-            other => return Err(format!("unknown option for disable: {other} (expected --user or --repo)")),
-        }
-    }
-    let _ = jj_cmd(&["--version"])?;
-    // L3: `disable --repo` outside a repository must fail clearly instead of reporting success.
-    if scope == ConfigScope::Repo {
-        let _ = find_jj_git_root()?;
-    }
+    let (sf, _) = parse_scope_and_preflight(args, false, "disable", "--user or --repo")?;
 
-    let sf = scope.jj_flag();
     if let Some(saved_raw) = jj_config_get_in_scope(sf, "jj-bolt.saved-git-path") {
         let saved = unquote_toml_string(&saved_raw);
         jj_cmd(&["config", "set", sf, "git.executable-path", &saved])?;
@@ -275,13 +242,13 @@ fn cmd_disable(args: &[String]) -> Result<i32, String> {
         jj_cmd(&["config", "unset", sf, "git.executable-path"])?;
     }
 
-    unset_if_managed(scope, "aliases.bolt", "jj-bolt.managed-alias");
-    unset_if_managed(scope, "templates.log", "jj-bolt.managed-log-template");
+    unset_if_managed(sf, "aliases.bolt", "jj-bolt.managed-alias");
+    unset_if_managed(sf, "templates.log", "jj-bolt.managed-log-template");
     if jj_config_get_in_scope(sf, "template-aliases.'bolt_badge(c)'").is_some() {
         let _ = jj_cmd(&["config", "unset", sf, "template-aliases.'bolt_badge(c)'"]);
     }
 
-    println!("Disabled jj-bolt ({} jj config cleaned).", scope.label());
+    println!("Disabled jj-bolt ({} jj config cleaned).", sf.trim_start_matches('-'));
     Ok(0)
 }
 
@@ -308,19 +275,9 @@ fn walk_verified_refs(
             continue;
         }
         let pin = if enforce_pins { extract_blake3_pin_from_refname(refname)? } else { None };
-        let commit_oid = match peel_to_commit(repo, oid) {
-            Ok(c) => c,
-            Err(e) if e.kind == ChainErrorKind::NotACommit => {
-                if pin.is_some() {
-                    return Err(format!("ref {} pins a BLAKE3 commit digest but target is not a commit", sanitize_for_tty(refname)));
-                }
-                continue;
-            }
-            Err(e) => return Err(format!("ref {}: {}", sanitize_for_tty(refname), e.message)),
-        };
-        let rep = verify_commit_chain_in_session(repo, &ctx, &commit_oid, pin.as_ref(), false, &mut session)
-            .map_err(|e| format!("ref {}: {}", sanitize_for_tty(refname), e.message))?;
-        visit(refname, rep.tip_carries_lines, pin.is_some())?;
+        if let Some(carries) = verify_ref_tip(repo, &ctx, &mut session, refname, oid, pin.as_ref())? {
+            visit(refname, carries, pin.is_some())?;
+        }
     }
     Ok(())
 }
