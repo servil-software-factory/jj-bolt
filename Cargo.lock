@@ -19,9 +19,9 @@ checksum = "3360fcf56b8c8707d84d4e52f68f1058a047ba82ddadc2b00290de4febc5b370"
 
 [[package]]
 name = "git-bolt"
-version = "1.2.0"
+version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fbf6c8ca4c15ee109ece77761b326debb1d774798d525c3eee95ce5708e0474c"
+checksum = "44889ca356e4aa1ee4d6e586e549bdb4af5e2dfa89a7d0b75f2a83294697d0aa"
 dependencies = [
  "blake3-servil-core",
 ]

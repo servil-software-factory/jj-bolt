@@ -10,7 +10,7 @@ use git_bolt::git::{GitRepo, Oid};
 use git_bolt::hex::{decode_lower_hex, to_hex};
 
 /// Verified BLAKE3 provenance tuple for a single commit (computed fail-closed
-/// through `verify_commit_chain`, never trusting unverified headers).
+/// through `verify_commit_chain`, never relying on unverified headers).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedProvenance {
     pub commit_sha1: Oid,

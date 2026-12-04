@@ -57,7 +57,7 @@ jobs:
           jj --version
           cargo nextest --version
 
-      - name: Format, counts, clippy, rustdoc, nextest, and planted-fault controls
+      - name: Format, counts, clippy, rustdoc, nextest, smoke test, and planted-fault controls
         run: |
           cargo fetch --locked
           cargo fmt -- --check
@@ -65,6 +65,8 @@ jobs:
           cargo clippy --all-targets --locked -- -D warnings
           RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
           cargo nextest run --locked
+          cargo build --locked --bins
+          python3 tools/smoke_user_env.py --bin-dir target/debug
           python3 tools/controls.py
 
       - name: Run causal RED->GREEN check on pull requests (cargo-causal)
