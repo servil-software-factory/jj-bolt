@@ -682,7 +682,6 @@ fn signed_commits_and_remote_plain_history_untouched_on_push() {
 
 #[test]
 fn deletion_push_scope_config_working_copy_id_and_cross_boundary_commands() {
-    use std::io::Write;
     use std::process::Stdio;
 
     let root = temp_dir("boundaries-and-audit");
@@ -841,7 +840,6 @@ fn audit_hardening_c1_h1_m6_m7_m8_m9_and_fault_coverage() {
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    use std::io::Write;
     mktree.stdin.as_mut().unwrap().write_all(evil_tree_entry.as_bytes()).unwrap();
     let evil_tree_hex = String::from_utf8_lossy(&mktree.wait_with_output().unwrap().stdout).trim().to_owned();
     let old_tree_hex = to_hex(&c1_parsed.tree);

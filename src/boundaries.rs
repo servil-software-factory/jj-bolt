@@ -13,14 +13,13 @@ use git_bolt::git::{GitOid, GitRepo};
 use git_bolt::hex::{decode_lower_hex, to_hex};
 
 /// Verified BLAKE3 provenance tuple for a single commit (computed fail-closed
-/// through `verify_commit_chain`, never relying on unverified headers).
+/// through `verify_commit_chain_oid`, never relying on unverified headers).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedProvenance {
     pub commit_oid: GitOid,
     pub commit_b3: B3Digest,
     pub tree_b3: B3Digest,
     pub parent_b3s: Vec<B3Digest>,
-    pub carrying: bool,
 }
 
 /// Compute and verify a commit's full BLAKE3 provenance (commit, tree, and parents).
@@ -48,7 +47,7 @@ pub fn verify_provenance(repo: &mut GitRepo, rev: &str) -> Result<VerifiedProven
         parent_b3s.push(pd);
     }
 
-    Ok(VerifiedProvenance { commit_oid, commit_b3, tree_b3, parent_b3s, carrying: rep.tip_carries_lines })
+    Ok(VerifiedProvenance { commit_oid, commit_b3, tree_b3, parent_b3s })
 }
 
 /// Format an invisible Markdown HTML comment for GitHub/GitLab/Forgejo PR descriptions.
@@ -374,13 +373,7 @@ mod tests {
     use super::*;
 
     fn sample_prov() -> VerifiedProvenance {
-        VerifiedProvenance {
-            commit_oid: GitOid::Sha1([0x11; 20]),
-            commit_b3: [0x22; 32],
-            tree_b3: [0x33; 32],
-            parent_b3s: vec![[0x44; 32], [0x55; 32]],
-            carrying: true,
-        }
+        VerifiedProvenance { commit_oid: GitOid::Sha1([0x11; 20]), commit_b3: [0x22; 32], tree_b3: [0x33; 32], parent_b3s: vec![[0x44; 32], [0x55; 32]] }
     }
 
     #[test]

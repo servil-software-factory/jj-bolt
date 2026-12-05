@@ -2,7 +2,7 @@
 
 `bolt-tree`, `bolt-parent`, and `bolt-gitlink` commit headers protect Git objects directly across `jj-bolt` and `git-bolt`. However, commits routinely cross boundaries where raw Git commit headers are stripped or invisible: GitHub/GitLab **Squash & Merge** PRs, RFC 5322 email patches, `jj` TUIs, container registries, SBOM/SLSA attestations, and package managers.
 
-`jj-bolt` provides first-class, fail-closed commands for every one of these boundaries — each verified through `verify_commit_chain` so an unverified or tampered commit is never stamped.
+`jj-bolt` provides first-class, fail-closed commands for every one of these boundaries — each verified through `verify_commit_chain_oid` so an unverified or tampered commit is never stamped (the optional `[bolt]` `jj log` template badge in §1 is a lightweight visual cue on ref names/trailers, not a cryptographic check).
 
 ---
 
@@ -20,7 +20,7 @@ Install automatically with `jj-bolt enable --with-template`, or add to `~/.confi
 log = 'bolt_badge(self) ++ builtin_log_compact(self)'
 ```
 
-This works natively in `jj log`, `jjui`, `lazyjj`, and any TUI that renders `jj` log templates, highlighting `+blake3-`-pinned bookmarks/tags and `Bolt-*` trailers with zero warnings.
+This works natively in `jj log`, `jjui`, `lazyjj`, and any TUI that renders `jj` log templates, highlighting `+blake3-`-pinned bookmarks/tags and `Bolt-*` trailers with zero warnings. Note that the template badge is a visual name/trailer cue only (it does not verify the digest itself — use `jj bolt log` or `jj bolt check` to verify).
 
 ### Honest limit & `jj bolt log`
 
@@ -96,7 +96,7 @@ Headers are emitted folded below 78 columns per RFC 5322 (unfolded single-line h
 
 ### Digest-bound release tags (`<tag>+blake3-<64-hex>`)
 
-Valid Git tag refname — and valid SemVer build metadata whenever `<tag>` is a SemVer version/pre-release without existing `+` metadata — enforced automatically on `jj git fetch`, `git fetch`, `check`, and `fsck` regardless of `bolt.missing`:
+Valid Git tag refname — and valid SemVer build metadata whenever `<tag>` is a SemVer version/pre-release without existing `+` metadata — enforced automatically on `jj git fetch`, `check`, and `fsck` (and on plain `git fetch` when `git-bolt` is also enabled), regardless of `bolt.missing`:
 
 ```sh
 TAG=$(jj bolt tag-name v1.0.0 main)
@@ -116,7 +116,7 @@ jj bolt release-meta main --format pyproject  # pyproject.toml [tool.bolt] (PEP 
 ```
 
 - **OCI / Docker / Podman:** `dev.servil.blake3.git-commit` and `dev.servil.blake3.git-tree` annotations are preserved verbatim by Docker Hub, GHCR, ECR, `docker`, `podman`, `containerd`, and Kubernetes, and silently ignored by stock clients.
-- **in-toto / SLSA / Sigstore DSSE:** `DigestSet` officially permits arbitrary algorithm keys (`"blake3"` alongside `"sha1"`/`"sha256"`) and unmodified verifiers ignore extra keys. `jj-bolt` emits the key matching the repository's Git object format.
+- **in-toto / SLSA / Sigstore DSSE:** `DigestSet` officially permits arbitrary algorithm keys (`"blake3"` alongside `"sha1"`/`"sha256"`) and unmodified verifiers ignore extra keys. `jj-bolt` emits the Git OID key matching the repository's object format (`sha1` or `sha256`) alongside `"blake3"`, where `"blake3"` is the canonical `git-bolt-blake3-v1` commit digest (`b3_commit`, see [`git-bolt` `SPEC.md §5`](https://github.com/servil-software-factory/git-bolt/blob/main/SPEC.md#5-what-a-git-bolt-commitment-binds-and-reliance-boundaries)), not a raw file hash.
 - **Native SHA-256 metadata:** for SHA-256 repositories, Cargo/Python metadata uses `git-commit-sha256 = "<64-hex>"` and in-toto uses `"sha256": "<64-hex>"`; SHA-1 repositories keep the original `git-commit-sha1` / `"sha1"` names for compatibility.
 - **Cargo (`[package.metadata.bolt]`):** explicitly reserved by Cargo, preserved verbatim inside published `.crate` tarballs on crates.io, zero warnings.
 - **Python (`[tool.bolt]`):** explicitly reserved by PEP 518 in `pyproject.toml`, zero `pip`/`uv` warnings.

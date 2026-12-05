@@ -2,6 +2,7 @@
 name = "jj-bolt"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.89"
 description = "jj-bolt: transparent, zero-friction BLAKE3 integrity for Jujutsu (jj), wire-compatible with git-bolt (pre-1.0 experimental)"
 repository = "https://github.com/servil-software-factory/jj-bolt"
 license = "MIT OR Apache-2.0 OR TGPPL-1.0" # OR BOSL-1.0, see LICENSE-BOSL.txt

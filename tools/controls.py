@@ -26,7 +26,7 @@ FAULTS = [
     (
         "skip_fetch_rollback",
         "src/shim.rs",
-        "        if let Some(gd) = &git_dir_abs\n            && !mutated_refs.is_empty()\n        {\n            rollback_fetched_refs(real_git, gd, &mutated_refs);\n        }",
+        "        if !mutated_refs.is_empty() {\n            rollback_fetched_refs(real_git, &git_dir_abs, &mutated_refs);\n        }",
         "        let _ = (&git_dir_abs, &mutated_refs);",
     ),
     (
@@ -39,7 +39,31 @@ FAULTS = [
         "skip_id_verification",
         "src/boundaries.rs",
         "    let rep = verify_commit_chain_oid(repo, &ctx, &commit_oid, None, true, true).map_err(|e| e.message)?;\n    let commit_b3 = rep.digest.ok_or_else(|| \"missing verified commit BLAKE3 digest\".to_string())?;",
-        "    let mut c0 = DigestCache::memory_only();\n    let commit_b3 = compute_commit_digest_oid(repo, &ctx, &commit_oid, &mut c0).map_err(|e| e.message)?;\n    let rep = git_bolt::chain::VerifyReportOid { commit_oid, status: git_bolt::chain::CommitmentStatus::Absent, digest: Some(commit_b3), carrying_commits: 0, plain_commits: 0, tip_carries_lines: false, shallow_boundary_hit: false, ancestry: git_bolt::chain::AncestryCoverageOid::CompleteToRoots, submodules: git_bolt::chain::SubmoduleCoverage::default(), unknown_companion_algorithms: Vec::new() };",
+        "    let mut c0 = DigestCache::memory_only();\n    let commit_b3 = compute_commit_digest_oid(repo, &ctx, &commit_oid, &mut c0).map_err(|e| e.message)?;",
+    ),
+    (
+        "skip_pre_push_tip_verification",
+        "src/shim.rs",
+        "        verify_final_tip_before_push(&mut repo, &ctx, &mut push_verify_session, &final_tip, &spec.dst_ref)?;",
+        "        let _ = (&mut push_verify_session, &final_tip);",
+    ),
+    (
+        "skip_fetch_missing_error",
+        "src/shim.rs",
+        "        MissingPolicy::Error => Err(format!(\"ref {} has no BLAKE3 bolt headers (bolt.missing=error)\", sanitize_for_tty(refname))),",
+        "        MissingPolicy::Error => Ok(None),",
+    ),
+    (
+        "skip_signed_ancestor_freeze",
+        "src/shim.rs",
+        "        if is_signed && frozen_by_signature.insert(oid) {",
+        "        if false && is_signed && frozen_by_signature.insert(oid) {",
+    ),
+    (
+        "skip_conflicting_forge_comment_check",
+        "src/boundaries.rs",
+        "            if prev != &parsed {\n                return Err(\"conflicting bolt:v1 comments found in document\".into());\n            }",
+        "            let _ = (prev, &parsed);",
     ),
 ]
 

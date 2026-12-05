@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shipped-code safety counts for git-bolt.
+"""Shipped-code safety counts for jj-bolt.
 
     python3 tools/counts.py              # enforce zero-tolerance counts
     python3 tools/counts.py --self-test  # prove every check rejects a planted violation
