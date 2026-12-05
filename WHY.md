@@ -85,7 +85,7 @@ On Nadia's team, **her 30-second Monday setup saves both her bacon and her Git-u
 
 We don't sell magic dust. Read these limits before relying on `jj-bolt`:
 
-- **Pre-1.0 experimental:** Both `git-bolt` (`0.5.0`) and `jj-bolt` (`0.1.0`) are experimental; canonical context strings and header formats may still change before 1.0.
+- **Pre-1.0 experimental:** `jj-bolt` (`0.1.0`) is experimental. It uses `git-bolt` 1.x's frozen `git-bolt-blake3-v1` wire format and context strings, which are stable across `git-bolt` 1.x releases; `jj-bolt` itself has not had an independent human security audit.
 - **Default mode (`bolt.missing = ignore`)** catches tampering on any commit that retains `bolt-*` headers — and on any plain ancestor already locked beneath a carrying commit — while letting a malicious mirror strip headers from an unpinned branch tip until you enable `bolt.missing = error` or `+blake3-` ref pins.
 - **Invisible forge comments (`<!-- bolt:v1 ... -->`)** survive GitHub Squash & Merge cleanly, *but* anyone with PR edit rights (or a compromised forge) can edit a PR body; treat them as cross-forge integrity glue, not an independent signature, unless paired with signed tags or external logs (see [BOUNDARIES.md](BOUNDARIES.md) for all four downsides and mitigations).
 - **Signed commits (`gpgsig`)** are intentionally left untouched so existing GPG/SSH/X.509 signatures never break.

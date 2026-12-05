@@ -55,7 +55,7 @@ pub fn run_cli(args: &[String]) -> Result<i32, String> {
     }
     match args[0].as_str() {
         "version" | "--version" | "-V" => {
-            println!("jj-bolt {VERSION} (pre-1.0 experimental; wire-compatible with git-bolt 0.5.0)");
+            println!("jj-bolt {VERSION} (pre-1.0 experimental; wire-compatible with git-bolt 1.x / git-bolt-blake3-v1)");
             Ok(0)
         }
         "enable" => cmd_enable(&args[1..]),
