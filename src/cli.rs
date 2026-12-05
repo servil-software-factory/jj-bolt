@@ -10,10 +10,10 @@ use crate::boundaries::{
 };
 use crate::shim::{MissingPolicy, load_missing_policy, verify_ref_tip};
 use git_bolt::canonical::{ContextKeys, sanitize_for_tty};
-use git_bolt::chain::{VerifySession, verify_commit_chain_in_session};
-use git_bolt::git::GitRepo;
+use git_bolt::chain::{VerifySession, verify_commit_chain_in_session_oid};
+use git_bolt::git::{GitOid, GitRepo};
 use git_bolt::hex::{agree, decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
-use git_bolt::hooks::{check_revision, set_missing_policy};
+use git_bolt::hooks::{format_verify_report_oid_human, inspect_revision_oid, set_missing_policy};
 use std::env;
 use std::io::{self, Read};
 use std::path::PathBuf;
@@ -164,7 +164,7 @@ fn resolve_jj_rev(rev: &str) -> Result<String, String> {
         && o.status.success()
     {
         let lines: Vec<&str> = std::str::from_utf8(&o.stdout).unwrap_or("").lines().map(str::trim).filter(|l| !l.is_empty()).collect();
-        if lines.len() == 1 && lines[0].len() == 40 {
+        if lines.len() == 1 && matches!(lines[0].len(), 40 | 64) {
             return Ok(lines[0].to_owned());
         }
         if lines.len() > 1 {
@@ -268,7 +268,7 @@ fn walk_verified_refs(
     mut visit: impl FnMut(&str, bool, bool) -> Result<(), String>,
 ) -> Result<(), String> {
     let ctx = ContextKeys::new();
-    let refs = repo.for_each_ref(None)?;
+    let refs = repo.for_each_ref_oid(None)?;
     let mut session = VerifySession::new(true);
     for (refname, oid) in &refs {
         if skip_jj_keep && refname.starts_with("refs/jj/keep/") {
@@ -359,14 +359,18 @@ fn cmd_check(args: &[String]) -> Result<i32, String> {
         i += 1;
     }
     let rev_s = rev.as_deref().unwrap_or("@");
-    // M7: extract `+blake3-` pin from bookmark/tag name BEFORE revset resolution turns it into 40-hex!
+    // M7: extract `+blake3-` pin from bookmark/tag name BEFORE revset resolution turns it into a raw OID.
     let pin_from_arg = extract_pin_from_jj_rev_arg(rev_s)?;
     let merged_expected =
         agree(pin_from_arg, expected, |a, b| format!("conflicting BLAKE3 expectations: refname pins {}, --expect requests {}", to_hex(a), to_hex(b)))?;
     let resolved = resolve_jj_rev(rev_s)?;
     let git_root = find_jj_git_root()?;
     let mut repo = GitRepo::open(Some(&git_root))?;
-    println!("{}", check_revision(&mut repo, &resolved, merged_expected.as_ref(), no_shallow)?);
+    let report = inspect_revision_oid(&mut repo, &resolved, merged_expected.as_ref(), no_shallow, false)?;
+    if let Some(msg) = report.status.failure_message() {
+        return Err(msg.to_owned());
+    }
+    println!("{}", format_verify_report_oid_human(&resolved, &report)?);
     Ok(0)
 }
 
@@ -401,13 +405,13 @@ fn cmd_log(args: &[String]) -> Result<i32, String> {
         let chg_s = parts.next().unwrap_or("");
         let bm_s = parts.next().unwrap_or("");
         let desc_s = parts.next().unwrap_or("");
-        if cid_s == "0000000000000000000000000000000000000000" {
+        if cid_s.len() == repo.object_format.hex_len() && cid_s.bytes().all(|b| b == b'0') {
             continue;
         }
-        let Ok(oid) = decode_lower_hex::<20>(cid_s) else {
+        let Ok(oid) = GitOid::from_hex(cid_s, repo.object_format) else {
             continue;
         };
-        let (badge, b3_short) = match verify_commit_chain_in_session(&mut repo, &ctx, &oid, None, true, &mut session) {
+        let (badge, b3_short) = match verify_commit_chain_in_session_oid(&mut repo, &ctx, &oid, None, true, &mut session) {
             Ok(rep) => {
                 let b3 = rep.digest.map(|d| to_hex(&d)[..12].to_owned()).unwrap_or_else(|| "????????????".into());
                 (if rep.tip_carries_lines { "bolt" } else { "plain" }, b3)

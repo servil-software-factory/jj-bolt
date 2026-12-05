@@ -194,6 +194,186 @@ fn team_interop_stack_back_to_back_push_and_zero_divergence_fetch() {
 }
 
 #[test]
+fn native_sha256_round_trip_push_fetch_and_cli() {
+    let root = temp_dir("native-sha256");
+    let up = root.join("upstream.git");
+    let seed = root.join("seed");
+    let home = root.join("bob-home");
+    fs::create_dir_all(&up).unwrap();
+    fs::create_dir_all(&seed).unwrap();
+    fs::create_dir_all(&home).unwrap();
+
+    // Native SHA-256 bare remote + a plain seed commit (40-hex SHA-1 assumptions
+    // must not be needed anywhere in clone/fetch/push).
+    run_git(&up, &home, &["init", "-q", "--bare", "--object-format=sha256"]);
+    run_git(&seed, &home, &["init", "-q", "-b", "main", "--object-format=sha256"]);
+    run_git(&seed, &home, &["config", "user.name", "Alice"]);
+    run_git(&seed, &home, &["config", "user.email", "alice@example.com"]);
+    fs::write(seed.join("seed.txt"), "sha256 seed\n").unwrap();
+    run_git(&seed, &home, &["add", "."]);
+    run_git(&seed, &home, &["commit", "-q", "-m", "seed"]);
+    run_git(&seed, &home, &["remote", "add", "origin", up.to_str().unwrap()]);
+    run_git(&seed, &home, &["push", "-q", "-u", "origin", "main"]);
+
+    setup_jj_user(&home);
+    let bob = root.join("bob");
+    run_jj(&root, &home, &["git", "clone", "--object-hash", "sha256", up.to_str().unwrap(), bob.to_str().unwrap()]);
+    run_jj(&bob, &home, &["bookmark", "track", "main", "--remote", "origin"]);
+
+    // Push through jj-bolt-git: the remote must receive a real SHA-256 commit
+    // carrying native `bolt-tree`/`bolt-parent` headers (not a SHA-1 fallback).
+    run_jj(&bob, &home, &["new", "main", "-m", "bob sha256 commit"]);
+    fs::write(bob.join("bob.txt"), "from native sha256 jj\n").unwrap();
+    run_jj(&bob, &home, &["bookmark", "set", "main", "-r", "@"]);
+    run_jj(&bob, &home, &["git", "push", "--bookmark", "main"]);
+
+    // Back-to-back push without fetching: state must translate the 64-hex lease
+    // and reparent the new child onto the first push's stamped SHA-256 twin.
+    fs::write(bob.join("bob2.txt"), "second native sha256 jj commit\n").unwrap();
+    run_jj(&bob, &home, &["describe", "-m", "second sha256 commit"]);
+    run_jj(&bob, &home, &["bookmark", "set", "main", "-r", "@"]);
+    run_jj(&bob, &home, &["git", "push", "--bookmark", "main"]);
+
+    let up_tip = String::from_utf8(run_git(&up, &home, &["rev-parse", "refs/heads/main"]).stdout).unwrap().trim().to_owned();
+    assert_eq!(up_tip.len(), 64, "upstream must use native SHA-256 OIDs");
+    let up_raw = String::from_utf8(run_git(&up, &home, &["cat-file", "-p", "refs/heads/main"]).stdout).unwrap();
+    let tree_oid = up_raw.strip_prefix("tree ").and_then(|s| s.lines().next()).unwrap();
+    assert_eq!(tree_oid.len(), 64, "commit tree header must use a 64-hex SHA-256 OID:\n{up_raw}");
+    assert!(up_raw.contains(&format!("bolt-tree blake3 {tree_oid} ")), "missing SHA-256 bolt-tree header:\n{up_raw}");
+    assert!(up_raw.contains("bolt-parent blake3 "), "missing bolt-parent header:\n{up_raw}");
+    assert!(up_raw.contains("change-id "), "jj change-id must be preserved:\n{up_raw}");
+
+    // git-bolt's format-aware fsck must accept the resulting native SHA-256 chain.
+    let mut up_repo = GitRepo::open(Some(&up)).unwrap();
+    let fsck_msg = fsck_repo(&mut up_repo).expect("upstream git-bolt fsck must pass on SHA-256");
+    assert!(fsck_msg.contains("1 carrying tip(s)"), "unexpected SHA-256 fsck: {fsck_msg}");
+    assert!(fsck_msg.contains("2 carrying commit(s) verified"), "unexpected SHA-256 fsck: {fsck_msg}");
+
+    // Bob fetches back the stamped twin and all CLI surfaces use the SHA-256 OID.
+    run_jj(&bob, &home, &["git", "fetch"]);
+    let bob_tip = String::from_utf8(run_jj(&bob, &home, &["log", "-r", "main", "--no-graph", "-T", "commit_id"]).stdout).unwrap().trim().to_owned();
+    assert_eq!(bob_tip, up_tip, "fetch must adopt the stamped SHA-256 commit without divergence");
+
+    let chk = run_jj_bolt_raw(&bob, &home, &["check", "main", "--no-shallow"]);
+    assert!(chk.status.success(), "jj-bolt check failed: {}", String::from_utf8_lossy(&chk.stderr));
+    let chk_s = String::from_utf8_lossy(&chk.stdout);
+    assert!(chk_s.contains("OK "), "unexpected check output: {chk_s}");
+    assert!(chk_s.contains("status:  verified"), "unexpected check output: {chk_s}");
+
+    let id = run_jj_bolt_raw(&bob, &home, &["id", "main"]);
+    assert!(id.status.success(), "jj-bolt id failed: {}", String::from_utf8_lossy(&id.stderr));
+    assert_eq!(String::from_utf8_lossy(&id.stdout).trim().len(), 64);
+
+    let fsck = run_jj_bolt_raw(&bob, &home, &["fsck"]);
+    assert!(fsck.status.success(), "jj-bolt fsck failed: {}", String::from_utf8_lossy(&fsck.stderr));
+    let fsck_s = String::from_utf8_lossy(&fsck.stdout);
+    assert!(fsck_s.contains("verified cleanly"), "unexpected fsck output: {fsck_s}");
+    assert!(!fsck_s.contains("(0 carrying BLAKE3 headers)"), "expected stamped refs: {fsck_s}");
+
+    let log = run_jj_bolt_raw(&bob, &home, &["log", "-r", "main"]);
+    assert!(log.status.success(), "jj-bolt log failed: {}", String::from_utf8_lossy(&log.stderr));
+    assert!(String::from_utf8_lossy(&log.stdout).contains("[bolt ]"), "expected bolt badge in jj-bolt log");
+
+    let meta = run_jj_bolt_raw(&bob, &home, &["release-meta", "main", "--format", "cargo"]);
+    assert!(meta.status.success(), "release-meta failed: {}", String::from_utf8_lossy(&meta.stderr));
+    let meta_s = String::from_utf8_lossy(&meta.stdout);
+    assert!(meta_s.contains("git-commit-sha256"), "SHA-256 release metadata must name its object format: {meta_s}");
+    assert!(meta_s.contains(&up_tip), "release-meta must embed the native SHA-256 OID: {meta_s}");
+
+    // Fresh colocated and non-colocated clones must verify the carrying SHA-256 fetch.
+    let bob2 = root.join("bob2");
+    run_jj(&root, &home, &["git", "clone", "--object-hash", "sha256", up.to_str().unwrap(), bob2.to_str().unwrap()]);
+    let bob_nc = root.join("bob-noncolocated");
+    run_jj(&root, &home, &["git", "clone", "--object-hash", "sha256", "--no-colocate", up.to_str().unwrap(), bob_nc.to_str().unwrap()]);
+    assert!(!bob_nc.join(".git").exists(), "SHA-256 clone must remain non-colocated");
+    let nc_id = run_jj_bolt_raw(&bob_nc, &home, &["id", "main@origin"]);
+    assert!(nc_id.status.success(), "non-colocated SHA-256 jj-bolt id failed: {}", String::from_utf8_lossy(&nc_id.stderr));
+    assert_eq!(String::from_utf8_lossy(&nc_id.stdout).trim(), String::from_utf8_lossy(&id.stdout).trim());
+
+    // Tamper with the carrying header on the SHA-256 remote: a fresh clone must
+    // fail closed, proving the SHA-256 fetch path really verifies (not stand-aside).
+    let mut up_repo = GitRepo::open(Some(&up)).unwrap();
+    let tip_oid = up_repo.rev_parse_oid("refs/heads/main").unwrap();
+    let (_, raw) = up_repo.read_object_oid(&tip_oid).unwrap();
+    let raw_s = String::from_utf8(raw).unwrap();
+    let mut lines = raw_s.lines();
+    let mut forged = String::new();
+    let mut replaced = false;
+    for line in lines.by_ref() {
+        if let Some(rest) = line.strip_prefix("bolt-tree blake3 ") {
+            let mut parts = rest.split(' ');
+            let claimed_tree = parts.next().unwrap();
+            forged.push_str(&format!("bolt-tree blake3 {claimed_tree} {}\n", "00".repeat(32)));
+            replaced = true;
+        } else {
+            forged.push_str(line);
+            forged.push('\n');
+        }
+    }
+    assert!(replaced, "could not find bolt-tree header to tamper with");
+    let forged_oid = up_repo.hash_object_write_oid(ObjKind::Commit, forged.as_bytes()).unwrap();
+    run_git(&up, &home, &["update-ref", "refs/heads/main", &forged_oid.to_hex()]);
+
+    // Existing SHA-256 clones must roll the mutated staging ref back on failed fetch.
+    let bad_fetch = run_jj_raw(&bob2, &home, &["git", "fetch"]);
+    assert!(!bad_fetch.status.success(), "tampered SHA-256 fetch must fail closed");
+    let fetch_err = String::from_utf8_lossy(&bad_fetch.stderr);
+    assert!(fetch_err.contains("mismatch"), "expected fetch verification failure, got:\n{fetch_err}");
+    let after_rollback = String::from_utf8(run_git(&bob2, &home, &["rev-parse", "refs/remotes/origin/main"]).stdout).unwrap().trim().to_owned();
+    assert_eq!(after_rollback, up_tip, "SHA-256 fetch must roll back to the last verified OID");
+
+    let bob3 = root.join("bob3");
+    let bad_clone = run_jj_raw(&root, &home, &["git", "clone", "--object-hash", "sha256", up.to_str().unwrap(), bob3.to_str().unwrap()]);
+    assert!(!bad_clone.status.success(), "tampered SHA-256 clone must fail closed");
+    let bad_err = String::from_utf8_lossy(&bad_clone.stderr);
+    assert!(bad_err.contains("mismatch") || bad_err.contains("UNVERIFIED"), "expected verification failure, got:\n{bad_err}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn native_sha256_shallow_plain_boundary_warns_without_fabricating_chain() {
+    let root = temp_dir("native-sha256-shallow");
+    let up = root.join("upstream.git");
+    let seed = root.join("seed");
+    let home = root.join("home");
+    fs::create_dir_all(&up).unwrap();
+    fs::create_dir_all(&seed).unwrap();
+    fs::create_dir_all(&home).unwrap();
+
+    run_git(&up, &home, &["init", "-q", "--bare", "--object-format=sha256"]);
+    run_git(&seed, &home, &["init", "-q", "-b", "main", "--object-format=sha256"]);
+    run_git(&seed, &home, &["config", "user.name", "Alice"]);
+    run_git(&seed, &home, &["config", "user.email", "alice@example.com"]);
+    for i in 1..=3 {
+        fs::write(seed.join("history.txt"), format!("commit {i}\n")).unwrap();
+        run_git(&seed, &home, &["add", "."]);
+        run_git(&seed, &home, &["commit", "-q", "-m", &format!("c{i}")]);
+    }
+    run_git(&seed, &home, &["remote", "add", "origin", up.to_str().unwrap()]);
+    run_git(&seed, &home, &["push", "-q", "-u", "origin", "main"]);
+
+    setup_jj_user(&home);
+    let bob = root.join("bob");
+    run_jj(&root, &home, &["git", "clone", "--object-hash", "sha256", "--depth", "1", up.to_str().unwrap(), bob.to_str().unwrap()]);
+    run_jj(&bob, &home, &["bookmark", "track", "main", "--remote", "origin"]);
+    run_jj(&bob, &home, &["new", "main", "-m", "shallow child"]);
+    fs::write(bob.join("child.txt"), "child\n").unwrap();
+    run_jj(&bob, &home, &["bookmark", "set", "main", "-r", "@"]);
+    let push = run_jj_raw(&bob, &home, &["git", "push", "--bookmark", "main"]);
+    assert!(push.status.success(), "shallow SHA-256 push should fall back to plain under bolt.missing=ignore: {}", String::from_utf8_lossy(&push.stderr));
+    assert!(
+        String::from_utf8_lossy(&push.stderr).contains(".git/shallow"),
+        "expected explicit shallow-boundary warning: {}",
+        String::from_utf8_lossy(&push.stderr)
+    );
+    let raw = String::from_utf8(run_git(&up, &home, &["cat-file", "-p", "refs/heads/main"]).stdout).unwrap();
+    assert!(!raw.contains("bolt-tree blake3 "), "must not fabricate a canonical chain past a shallow plain boundary:\n{raw}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn tampered_fetch_and_clone_fail_closed_and_roll_back_atomically() {
     let root = temp_dir("tamper");
     let (up, c1_oid) = create_upstream_with_carrying_commit(&root);

@@ -1,17 +1,17 @@
 //! Atomic, file-locked local persistence for `jj-bolt` inside `<git-dir>/jj-bolt-state`.
 //!
 //! Stores two kinds of records in plain UTF-8 lines (zero external deps):
-//! - `rcommit <orig_40hex> <stamped_40hex> <remote>`: per-remote mapping from
-//!   a `jj` pre-bolt commit OID to its `bolt-*`-carrying commit OID (M3:
-//!   prevents one remote's stamped twin from reparenting commits pushed to
-//!   another remote that already holds the plain commit).
-//! - `lease <orig_40hex> <stamped_40hex> <remote> <dst_ref>`: last successfully
-//!   pushed `(orig, stamped)` pair for `(remote, dst_ref)` so back-to-back
+//! - `rcommit <orig> <stamped> <remote>`: per-remote mapping from a `jj`
+//!   pre-bolt commit OID to its `bolt-*`-carrying commit OID (M3: prevents one
+//!   remote's stamped twin from reparenting commits pushed to another remote
+//!   that already holds the plain commit). OIDs are Git's native hex width:
+//!   40 hex chars for SHA-1 repositories, 64 for SHA-256 repositories.
+//! - `lease <orig> <stamped> <remote> <dst_ref>`: last successfully pushed
+//!   `(orig, stamped)` pair for `(remote, dst_ref)` so back-to-back
 //!   `jj git push` commands translate `--force-with-lease` accurately without
 //!   requiring an intermediate `jj git fetch`.
 
-use git_bolt::git::Oid;
-use git_bolt::hex::{decode_lower_hex, to_hex};
+use git_bolt::git::{GitOid, ObjectFormat};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::path::Path;
@@ -41,9 +41,9 @@ impl BoltStateLock {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct BoltState {
     /// `(remote, orig_oid)` -> stamped commit OID (scoped per remote; M3).
-    pub commits: BTreeMap<(String, Oid), Oid>,
+    pub commits: BTreeMap<(String, GitOid), GitOid>,
     /// `(remote, dst_ref)` -> `(orig_tip, stamped_tip)` of last successful push.
-    pub leases: BTreeMap<(String, String), (Oid, Oid)>,
+    pub leases: BTreeMap<(String, String), (GitOid, GitOid)>,
 }
 
 impl BoltState {
@@ -58,6 +58,18 @@ impl BoltState {
         Self::parse(&raw)
     }
 
+    /// Load state and reject records whose OID width does not match the
+    /// repository's object format (stale/cross-format state fails closed).
+    pub fn load_for_format(git_dir: &Path, fmt: ObjectFormat) -> Result<Self, String> {
+        let st = Self::load(git_dir)?;
+        let bad_commit = st.commits.iter().any(|((_, orig), stamped)| orig.format() != fmt || stamped.format() != fmt);
+        let bad_lease = st.leases.values().any(|(orig, stamped)| orig.format() != fmt || stamped.format() != fmt);
+        if bad_commit || bad_lease {
+            return Err(format!("jj-bolt-state contains OIDs that do not match repository object format {}", fmt.as_str()));
+        }
+        Ok(st)
+    }
+
     /// Parse plain-text state records without stripping Unicode whitespace
     /// (such as U+00A0 NBSP) from refnames (L4).
     pub fn parse(raw: &str) -> Result<Self, String> {
@@ -70,8 +82,21 @@ impl BoltState {
                 continue;
             }
             let err = |msg: &str| format!("jj-bolt-state line {}: {msg}", idx + 1);
-            let decode_pair = |a: &str, b: &str| -> Result<(Oid, Oid), String> {
-                Ok((decode_lower_hex::<20>(a).map_err(|e| err(&e))?, decode_lower_hex::<20>(b).map_err(|e| err(&e))?))
+            let decode_oid = |s: &str| -> Result<GitOid, String> {
+                let fmt = match s.len() {
+                    40 => ObjectFormat::Sha1,
+                    64 => ObjectFormat::Sha256,
+                    _ => return Err(err("OID must be 40-hex (SHA-1) or 64-hex (SHA-256)")),
+                };
+                GitOid::from_hex(s, fmt).map_err(|e| err(&e))
+            };
+            let decode_pair = |a: &str, b: &str| -> Result<(GitOid, GitOid), String> {
+                let a = decode_oid(a)?;
+                let b = decode_oid(b)?;
+                if a.format() != b.format() {
+                    return Err(err("orig and stamped OIDs must use the same Git object format"));
+                }
+                Ok((a, b))
             };
             let (kind, rest) = line.split_once(' ').ok_or_else(|| err("unknown record kind"))?;
             match kind {
@@ -110,7 +135,7 @@ impl BoltState {
     }
 
     /// Return the commit mapping table scoped to `remote`.
-    pub fn commits_for_remote(&self, remote: &str) -> BTreeMap<Oid, Oid> {
+    pub fn commits_for_remote(&self, remote: &str) -> BTreeMap<GitOid, GitOid> {
         self.commits.iter().filter(|((r, _), _)| r == remote).map(|((_, orig), &stamped)| (*orig, stamped)).collect()
     }
 
@@ -121,14 +146,14 @@ impl BoltState {
             if remote.contains([' ', '\n', '\r']) {
                 continue;
             }
-            out.push_str(&format!("rcommit {} {} {remote}\n", to_hex(orig), to_hex(stamped)));
+            out.push_str(&format!("rcommit {} {} {remote}\n", orig.to_hex(), stamped.to_hex()));
         }
         for ((remote, dst_ref), (orig, stamped)) in &self.leases {
             // Skip entries whose remote or refname contains line breaks or spaces that cannot round-trip cleanly.
             if remote.contains([' ', '\n', '\r']) || dst_ref.contains(['\n', '\r']) {
                 continue;
             }
-            out.push_str(&format!("lease {} {} {} {}\n", to_hex(orig), to_hex(stamped), remote, dst_ref));
+            out.push_str(&format!("lease {} {} {} {}\n", orig.to_hex(), stamped.to_hex(), remote, dst_ref));
         }
         out
     }
@@ -146,7 +171,7 @@ impl BoltState {
 
     /// Translate a `--force-with-lease=<dst_ref>:<orig>` value if our last
     /// confirmed push for `(remote, dst_ref)` sent `stamped` for `orig`.
-    pub fn translate_lease(&self, remote: &str, dst_ref: &str, lease_oid: &Oid) -> Option<Oid> {
+    pub fn translate_lease(&self, remote: &str, dst_ref: &str, lease_oid: &GitOid) -> Option<GitOid> {
         let (orig, stamped) = self.leases.get(&(remote.to_owned(), dst_ref.to_owned()))?;
         if orig == lease_oid { Some(*stamped) } else { None }
     }
@@ -156,12 +181,16 @@ impl BoltState {
 mod tests {
     use super::*;
 
+    fn oid(byte: u8) -> GitOid {
+        GitOid::Sha1([byte; 20])
+    }
+
     #[test]
     fn round_trip_per_remote_and_nbsp_refname() {
         let mut st = BoltState::default();
-        let a = [0x11u8; 20];
-        let b = [0x22u8; 20];
-        let c = [0x33u8; 20];
+        let a = oid(0x11);
+        let b = oid(0x22);
+        let c = oid(0x33);
         st.commits.insert(("origin".to_owned(), a), b);
         st.commits.insert(("other".to_owned(), a), c);
         // L4: refname ending in U+00A0 NBSP must survive serialize -> parse intact!
@@ -189,8 +218,8 @@ mod tests {
             handles.push(std::thread::spawn(move || {
                 let _guard = BoltStateLock::acquire(&d).unwrap();
                 let mut st = BoltState::load(&d).unwrap();
-                let orig = [i + 1; 20];
-                let stamped = [i + 101; 20];
+                let orig = oid(i + 1);
+                let stamped = oid(i + 101);
                 st.leases.insert(("origin".to_owned(), format!("refs/heads/b{i}")), (orig, stamped));
                 st.save(&d).unwrap();
             }));
@@ -200,6 +229,34 @@ mod tests {
         }
         let final_st = BoltState::load(&dir).unwrap();
         assert_eq!(final_st.leases.len(), 8, "all 8 concurrent writers must survive under BoltStateLock");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sha256_state_round_trip() {
+        let mut st = BoltState::default();
+        let a = GitOid::Sha256([0x41; 32]);
+        let b = GitOid::Sha256([0x42; 32]);
+        st.commits.insert(("origin".to_owned(), a), b);
+        st.leases.insert(("origin".to_owned(), "refs/heads/main".to_owned()), (a, b));
+        let text = st.serialize();
+        assert!(text.contains(&a.to_hex()));
+        assert!(text.contains(&b.to_hex()));
+        assert_eq!(BoltState::parse(&text).unwrap(), st);
+    }
+
+    #[test]
+    fn cross_format_state_is_rejected_for_repo() {
+        let dir = std::env::temp_dir().join(format!("jj-bolt-format-state-test-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let a = GitOid::Sha256([0x41; 32]);
+        let b = GitOid::Sha256([0x42; 32]);
+        let mut st = BoltState::default();
+        st.leases.insert(("origin".to_owned(), "refs/heads/main".to_owned()), (a, b));
+        st.save(&dir).unwrap();
+        assert!(BoltState::load_for_format(&dir, ObjectFormat::Sha256).is_ok());
+        assert!(BoltState::load_for_format(&dir, ObjectFormat::Sha1).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }

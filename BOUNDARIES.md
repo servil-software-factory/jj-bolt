@@ -30,7 +30,7 @@ This works natively in `jj log`, `jjui`, `lazyjj`, and any TUI that renders `jj`
 jj bolt log [-r <revset>]
 ```
 
-Output shows `[bolt ]` (verified carrying), `[plain]` (no headers), or `[FAIL ]` (tampered — exits non-zero) alongside each commit's `change_id`, SHA-1 prefix, and verified short BLAKE3 commit ID (`b3:...`).
+Output shows `[bolt ]` (verified carrying), `[plain]` (no headers), or `[FAIL ]` (tampered — exits non-zero) alongside each commit's `change_id`, Git OID prefix (SHA-1 or SHA-256), and verified short BLAKE3 commit ID (`b3:...`).
 
 ---
 
@@ -113,6 +113,7 @@ jj bolt release-meta main --format pyproject  # pyproject.toml [tool.bolt] (PEP 
 ```
 
 - **OCI / Docker / Podman:** `dev.servil.blake3.git-commit` and `dev.servil.blake3.git-tree` annotations are preserved verbatim by Docker Hub, GHCR, ECR, `docker`, `podman`, `containerd`, and Kubernetes, and silently ignored by stock clients.
-- **in-toto / SLSA / Sigstore DSSE:** `DigestSet` officially permits arbitrary algorithm keys (`"blake3"` alongside `"sha1"`/`"sha256"`) and unmodified verifiers ignore extra keys.
+- **in-toto / SLSA / Sigstore DSSE:** `DigestSet` officially permits arbitrary algorithm keys (`"blake3"` alongside `"sha1"`/`"sha256"`) and unmodified verifiers ignore extra keys. `jj-bolt` emits the key matching the repository's Git object format.
+- **Native SHA-256 metadata:** for SHA-256 repositories, Cargo/Python metadata uses `git-commit-sha256 = "<64-hex>"` and in-toto uses `"sha256": "<64-hex>"`; SHA-1 repositories keep the original `git-commit-sha1` / `"sha1"` names for compatibility.
 - **Cargo (`[package.metadata.bolt]`):** explicitly reserved by Cargo, preserved verbatim inside published `.crate` tarballs on crates.io, zero warnings.
 - **Python (`[tool.bolt]`):** explicitly reserved by PEP 518 in `pyproject.toml`, zero `pip`/`uv` warnings.

@@ -10,7 +10,7 @@
 
 If you use Jujutsu at work, you probably know the drill: your teammates use stock `git`, your company hosts code on GitHub or GitLab, and you love `jj` specifically because **nobody else has to change a single thing** for you to use it.
 
-You also know the quiet crypto skeleton sitting underneath every Git-backed `jj` repository: every blob, tree, and commit on disk and on the wire is still identified by **160-bit SHA-1**, guarded only by SHA1DC (Git's collision-detection heuristic). Waiting for GitHub, CI, and every teammate to survive a flag-day SHA-256 repository migration has stalled for years.
+You also know the quiet crypto skeleton sitting underneath every Git-backed `jj` repository: most blobs, trees, and commits on disk and on the wire are still identified by **160-bit SHA-1**, guarded only by SHA1DC (Git's collision-detection heuristic). Git's SHA-256 object format exists, but it is still a Git object ID rather than an independent BLAKE3 integrity layer, and waiting for GitHub, CI, and every teammate to survive a flag-day migration has stalled for years.
 
 Here is how one `jj` user adopts 256-bit BLAKE3 integrity **today**, with **zero friction**, **zero Git upgrade**, and **zero disruption to Git-using colleagues** — and why that single 30-second decision ends up saving everyone's bacon down the road.
 
@@ -89,5 +89,6 @@ We don't sell magic dust. Read these limits before relying on `jj-bolt`:
 - **Default mode (`bolt.missing = ignore`)** catches tampering on any commit that retains `bolt-*` headers — and on any plain ancestor already locked beneath a carrying commit — while letting a malicious mirror strip headers from an unpinned branch tip until you enable `bolt.missing = error` or `+blake3-` ref pins.
 - **Invisible forge comments (`<!-- bolt:v1 ... -->`)** survive GitHub Squash & Merge cleanly, *but* anyone with PR edit rights (or a compromised forge) can edit a PR body; treat them as cross-forge integrity glue, not an independent signature, unless paired with signed tags or external logs (see [BOUNDARIES.md](BOUNDARIES.md) for all four downsides and mitigations).
 - **Signed commits (`gpgsig`)** are intentionally left untouched so existing GPG/SSH/X.509 signatures never break.
+- **Native Git object formats:** both SHA-1 (40-hex OIDs) and SHA-256 (64-hex OIDs) repositories are supported end-to-end, including clone, fetch, push, rollback, state, `fsck`, and provenance formats. SHA-256 clones use `jj git clone --object-hash sha256`; the canonical BLAKE3 IDs stay 64-hex regardless of Git's object format.
 
 Ready to try it in 30 seconds? Head back to [README.md](README.md) or read [BOUNDARIES.md](BOUNDARIES.md) for forge, email, container, and package-manager recipes.

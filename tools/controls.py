@@ -32,14 +32,14 @@ FAULTS = [
     (
         "skip_push_stamping",
         "src/shim.rs",
-        "            let stamped_oid = add_blake3_headers_to_commit(&mut repo, &target_oid)?;",
+        "            let stamped_oid = add_blake3_headers_to_commit_oid(&mut repo, &target_oid)?;",
         "            let stamped_oid = target_oid;",
     ),
     (
         "skip_id_verification",
         "src/boundaries.rs",
-        "    let rep = verify_commit_chain(repo, &ctx, &commit_sha1, None, true, true).map_err(|e| e.message)?;\n    let commit_b3 = rep.digest.ok_or_else(|| \"missing verified commit BLAKE3 digest\".to_string())?;",
-        "    let mut c0 = DigestCache::memory_only();\n    let commit_b3 = compute_commit_digest(repo, &ctx, &commit_sha1, &mut c0).map_err(|e| e.message)?;\n    let rep = git_bolt::chain::VerifyReport { commit_oid: commit_sha1, status: git_bolt::chain::CommitmentStatus::Absent, digest: Some(commit_b3), carrying_commits: 0, plain_commits: 0, tip_carries_lines: false, shallow_boundary_hit: false, ancestry: git_bolt::chain::AncestryCoverage::CompleteToRoots, submodules: git_bolt::chain::SubmoduleCoverage::default(), unknown_companion_algorithms: Vec::new() };",
+        "    let rep = verify_commit_chain_oid(repo, &ctx, &commit_oid, None, true, true).map_err(|e| e.message)?;\n    let commit_b3 = rep.digest.ok_or_else(|| \"missing verified commit BLAKE3 digest\".to_string())?;",
+        "    let mut c0 = DigestCache::memory_only();\n    let commit_b3 = compute_commit_digest_oid(repo, &ctx, &commit_oid, &mut c0).map_err(|e| e.message)?;\n    let rep = git_bolt::chain::VerifyReportOid { commit_oid, status: git_bolt::chain::CommitmentStatus::Absent, digest: Some(commit_b3), carrying_commits: 0, plain_commits: 0, tip_carries_lines: false, shallow_boundary_hit: false, ancestry: git_bolt::chain::AncestryCoverageOid::CompleteToRoots, submodules: git_bolt::chain::SubmoduleCoverage::default(), unknown_companion_algorithms: Vec::new() };",
     ),
 ]
 

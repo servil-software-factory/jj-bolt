@@ -1,5 +1,6 @@
 //! `jj-bolt` — transparent, zero-friction BLAKE3 integrity for Jujutsu (`jj`),
-//! 100% wire-compatible with [`git_bolt`].
+//! 100% wire-compatible with [`git_bolt`], with native support for both Git
+//! SHA-1 (40-hex) and SHA-256 (64-hex) repositories.
 //!
 //! - [`state`]: atomic local persistence of pre-bolt -> stamped commit mappings
 //!   and last-pushed lease translations inside `<git-dir>/jj-bolt-state`.
