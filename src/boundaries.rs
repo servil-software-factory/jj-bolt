@@ -200,46 +200,88 @@ pub fn check_forge_comment(actual: &VerifiedProvenance, expected: &ForgeComment,
     check_expected(actual, expected, "bolt:v1 tree", "bolt:v1 commit", "bolt:v1 parent digest list", tree_only)
 }
 
+/// Append one `X-Bolt-*` header using an RFC 5322 folded continuation line for
+/// the 64-hex digest, keeping every emitted physical line below 78 columns.
+fn push_folded_digest_header(out: &mut String, name: &str, digest: &B3Digest) {
+    out.push_str(name);
+    out.push_str(": blake3\n ");
+    out.push_str(&to_hex(digest));
+    out.push('\n');
+}
+
 /// Format RFC 5322 email headers (`X-Bolt-*`) for `git format-patch` / mailing-list patches.
 /// Silently ignored by `git am` and mailers; preserved in mailing-list archives.
 pub fn format_patch_headers(p: &VerifiedProvenance) -> String {
-    let mut out = format!("X-Bolt-Version: 1\nX-Bolt-Commit: blake3 {}\nX-Bolt-Tree: blake3 {}\n", to_hex(&p.commit_b3), to_hex(&p.tree_b3));
+    let mut out = String::from("X-Bolt-Version: 1\n");
+    push_folded_digest_header(&mut out, "X-Bolt-Commit", &p.commit_b3);
+    push_folded_digest_header(&mut out, "X-Bolt-Tree", &p.tree_b3);
     for pd in &p.parent_b3s {
-        out.push_str(&format!("X-Bolt-Parent: blake3 {}\n", to_hex(pd)));
+        push_folded_digest_header(&mut out, "X-Bolt-Parent", pd);
     }
     out
 }
 
-/// Parse RFC 5322 `X-Bolt-*` headers strictly from the email header section
-/// (stopping at the first blank line so body text cannot spoof headers).
-pub fn parse_patch_headers(mbox: &str) -> Result<PatchHeaders, String> {
+fn trim_header_ws(mut s: &[u8]) -> &[u8] {
+    while matches!(s.first(), Some(b' ' | b'\t')) {
+        s = &s[1..];
+    }
+    while matches!(s.last(), Some(b' ' | b'\t')) {
+        s = &s[..s.len() - 1];
+    }
+    s
+}
+
+/// Parse RFC 5322 `X-Bolt-*` headers strictly from the email header section,
+/// stopping at the first blank line so body text cannot spoof headers.
+///
+/// This operates on raw bytes: the message body may be an arbitrary binary
+/// patch. Header folding (a line beginning with SP or HTAB) is unfolded before
+/// parsing, as required for mail transport interoperability.
+pub fn parse_patch_headers_bytes(mbox: &[u8]) -> Result<PatchHeaders, String> {
     let mut version_seen = false;
     let mut commit_b3: Option<B3Digest> = None;
     let mut tree_b3: Option<B3Digest> = None;
     let mut parent_b3s: Vec<B3Digest> = Vec::new();
 
-    for raw_line in mbox.lines() {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    let mut logical_lines: Vec<Vec<u8>> = Vec::new();
+    for raw_line in mbox.split(|&b| b == b'\n') {
+        let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
         if line.is_empty() {
             // End of RFC 5322 header section.
             break;
         }
-        let Some((name, val)) = line.split_once(':') else {
+        if matches!(line.first(), Some(b' ' | b'\t')) {
+            let prev = logical_lines.last_mut().ok_or("RFC 5322 continuation line before any header")?;
+            prev.push(b' ');
+            prev.extend_from_slice(trim_header_ws(line));
+        } else {
+            logical_lines.push(line.to_vec());
+        }
+    }
+
+    for line in logical_lines {
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
             continue;
         };
-        let v = val.trim();
-        if name.eq_ignore_ascii_case("X-Bolt-Version") {
+        let name = &line[..colon];
+        let is_bolt = name.len() >= b"X-Bolt-".len() && name[..b"X-Bolt-".len()].eq_ignore_ascii_case(b"X-Bolt-");
+        if !is_bolt {
+            continue;
+        }
+        let value = trim_header_ws(&line[colon + 1..]);
+        let v = std::str::from_utf8(value).map_err(|_| "X-Bolt header value is not valid UTF-8")?;
+        if name.eq_ignore_ascii_case(b"X-Bolt-Version") {
             if v != "1" {
                 return Err(format!("unsupported X-Bolt-Version {v:?} (expected 1)"));
             }
             version_seen = true;
-        } else if name.eq_ignore_ascii_case("X-Bolt-Commit") {
+        } else if name.eq_ignore_ascii_case(b"X-Bolt-Commit") {
             let hex = v.strip_prefix("blake3 ").ok_or("X-Bolt-Commit must start with `blake3 `")?;
             set_once(&mut commit_b3, decode_lower_hex::<32>(hex)?, "duplicate X-Bolt-Commit header")?;
-        } else if name.eq_ignore_ascii_case("X-Bolt-Tree") {
+        } else if name.eq_ignore_ascii_case(b"X-Bolt-Tree") {
             let hex = v.strip_prefix("blake3 ").ok_or("X-Bolt-Tree must start with `blake3 `")?;
             set_once(&mut tree_b3, decode_lower_hex::<32>(hex)?, "duplicate X-Bolt-Tree header")?;
-        } else if name.eq_ignore_ascii_case("X-Bolt-Parent") {
+        } else if name.eq_ignore_ascii_case(b"X-Bolt-Parent") {
             let hex = v.strip_prefix("blake3 ").ok_or("X-Bolt-Parent must start with `blake3 `")?;
             parent_b3s.push(decode_lower_hex::<32>(hex)?);
         }
@@ -251,18 +293,38 @@ pub fn parse_patch_headers(mbox: &str) -> Result<PatchHeaders, String> {
     Ok(ExpectedProvenance { commit_b3: commit_b3.ok_or("missing X-Bolt-Commit header")?, tree_b3: tree_b3.ok_or("missing X-Bolt-Tree header")?, parent_b3s })
 }
 
+/// Parse RFC 5322 `X-Bolt-*` headers from a UTF-8 message.
+pub fn parse_patch_headers(mbox: &str) -> Result<PatchHeaders, String> {
+    parse_patch_headers_bytes(mbox.as_bytes())
+}
+
 /// Verify a commit's provenance against parsed `X-Bolt-*` email headers.
 pub fn check_patch_headers(actual: &VerifiedProvenance, expected: &PatchHeaders, tree_only: bool) -> Result<(), String> {
     check_expected(actual, expected, "X-Bolt-Tree", "X-Bolt-Commit", "X-Bolt-Parent list", tree_only)
 }
 
-/// Build a digest-bound tag name `<tag>+blake3-<64-hex>` (valid Git tag & SemVer build metadata).
-pub fn format_bound_tag(tag: &str, p: &VerifiedProvenance) -> Result<String, String> {
-    if tag.is_empty() || tag.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err(format!("invalid tag prefix {tag:?}"));
+fn is_valid_git_tag_refname(tag: &str) -> bool {
+    if tag.is_empty() || tag == "@" || tag.contains("..") || tag.contains("@{") || tag.contains('\\') {
+        return false;
     }
-    if tag.contains("+blake3-") {
-        return Err(format!("tag prefix {tag:?} already contains a +blake3- pin"));
+    if tag.starts_with('/') || tag.ends_with('/') || tag.contains("//") || tag.ends_with('.') {
+        return false;
+    }
+    if tag.bytes().any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[')) {
+        return false;
+    }
+    tag.split('/').all(|component| !component.starts_with('.') && !component.ends_with(".lock"))
+}
+
+/// Build a digest-bound tag name `<tag>+blake3-<64-hex>` that is a valid Git
+/// tag refname. If `tag` is a SemVer version/pre-release without build
+/// metadata, the result is also valid SemVer build metadata.
+pub fn format_bound_tag(tag: &str, p: &VerifiedProvenance) -> Result<String, String> {
+    if !is_valid_git_tag_refname(tag) {
+        return Err(format!("invalid Git tag prefix {tag:?}"));
+    }
+    if tag.contains('+') {
+        return Err(format!("tag prefix {tag:?} already contains '+' build metadata"));
     }
     Ok(format!("{tag}+blake3-{}", to_hex(&p.commit_b3)))
 }
@@ -355,9 +417,23 @@ mod tests {
     fn patch_headers_round_trip_and_body_spoof_ignored() {
         let p = sample_prov();
         let hdrs = format_patch_headers(&p);
-        let mbox = format!("From: Alice <a@e>\nSubject: [PATCH] fix\n{hdrs}\nBody text below blank line:\nX-Bolt-Tree: blake3 {}\n", "ff".repeat(32));
-        let parsed = parse_patch_headers(&mbox).unwrap();
+        assert!(hdrs.lines().all(|l| l.len() <= 78), "emitted RFC 5322 headers should stay within 78 columns:\n{hdrs}");
+        let mut mbox =
+            format!("From: Alice <a@e>\nSubject: [PATCH] fix\n{hdrs}\nBody text below blank line:\nX-Bolt-Tree: blake3 {}\n", "ff".repeat(32)).into_bytes();
+        // Raw non-UTF-8 patch payload after the blank separator must not break header verification.
+        mbox.extend_from_slice(&[0xff, 0xfe, 0x00, b'\n']);
+        let parsed = parse_patch_headers_bytes(&mbox).unwrap();
         check_patch_headers(&p, &parsed, false).unwrap();
+
+        // Single-line (unfolded) headers from older emitters remain accepted too.
+        let flat = format!(
+            "X-Bolt-Version: 1\nX-Bolt-Commit: blake3 {}\nX-Bolt-Tree: blake3 {}\nX-Bolt-Parent: blake3 {}\nX-Bolt-Parent: blake3 {}\n\n",
+            to_hex(&p.commit_b3),
+            to_hex(&p.tree_b3),
+            to_hex(&p.parent_b3s[0]),
+            to_hex(&p.parent_b3s[1]),
+        );
+        check_patch_headers(&p, &parse_patch_headers(&flat).unwrap(), false).unwrap();
     }
 
     #[test]
@@ -366,6 +442,11 @@ mod tests {
         let tag = format_bound_tag("v1.2.3", &p).unwrap();
         assert_eq!(tag, format!("v1.2.3+blake3-{}", "22".repeat(32)));
         assert!(format_bound_tag("v1+blake3-aa", &p).is_err());
+        assert!(format_bound_tag("v1.0.0+meta", &p).is_err());
+        assert!(format_bound_tag("bad..name", &p).is_err());
+        assert!(format_bound_tag("bad~1", &p).is_err());
+        assert!(format_bound_tag("dir/.hidden", &p).is_err());
+        assert!(format_bound_tag("foo.lock", &p).is_err());
         for fmt in ["all", "oci", "intoto", "cargo", "pyproject", "json"] {
             let s = format_release_meta(&p, fmt).unwrap();
             assert!(s.contains(&"22".repeat(32)));

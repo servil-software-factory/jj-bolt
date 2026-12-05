@@ -6,7 +6,7 @@
 use crate::VERSION;
 use crate::boundaries::{
     check_forge_comment, check_patch_headers, format_bound_tag, format_forge_comment, format_patch_headers, format_release_meta, parse_forge_comment,
-    parse_patch_headers, upsert_forge_comment, verify_provenance,
+    parse_patch_headers_bytes, upsert_forge_comment, verify_provenance,
 };
 use crate::shim::{MissingPolicy, load_missing_policy, verify_ref_tip};
 use git_bolt::canonical::{ContextKeys, sanitize_for_tty};
@@ -508,13 +508,17 @@ fn cmd_policy(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
-fn read_stdin_bounded(max_bytes: usize) -> Result<String, String> {
+fn read_stdin_bounded_bytes(max_bytes: usize) -> Result<Vec<u8>, String> {
     let mut buf = Vec::new();
     io::stdin().take((max_bytes as u64).saturating_add(1)).read_to_end(&mut buf).map_err(|e| format!("read stdin: {e}"))?;
     if buf.len() > max_bytes {
         return Err(format!("stdin exceeds {max_bytes} byte limit"));
     }
-    String::from_utf8(buf).map_err(|_| "stdin is not valid UTF-8".to_string())
+    Ok(buf)
+}
+
+fn read_stdin_bounded(max_bytes: usize) -> Result<String, String> {
+    String::from_utf8(read_stdin_bounded_bytes(max_bytes)?).map_err(|_| "stdin is not valid UTF-8".to_string())
 }
 
 fn cmd_forge_comment(args: &[String]) -> Result<i32, String> {
@@ -547,7 +551,7 @@ fn cmd_verify_boundary(
     cmd_name: &str,
     label: &str,
     allow_text_flag: bool,
-    parse: fn(&str) -> Result<crate::boundaries::ExpectedProvenance, String>,
+    parse: fn(&[u8]) -> Result<crate::boundaries::ExpectedProvenance, String>,
     check: fn(&crate::boundaries::VerifiedProvenance, &crate::boundaries::ExpectedProvenance, bool) -> Result<(), String>,
 ) -> Result<i32, String> {
     let mut rev: Option<String> = None;
@@ -573,8 +577,8 @@ fn cmd_verify_boundary(
         i += 1;
     }
     let input = match text {
-        Some(t) => t,
-        None => read_stdin_bounded(4 * 1024 * 1024)?,
+        Some(t) => t.into_bytes(),
+        None => read_stdin_bounded_bytes(4 * 1024 * 1024)?,
     };
     let expected = parse(&input)?;
     let rev_s = rev.as_deref().unwrap_or("@");
@@ -589,8 +593,13 @@ fn cmd_verify_boundary(
     Ok(0)
 }
 
+fn parse_forge_comment_input(bytes: &[u8]) -> Result<crate::boundaries::ExpectedProvenance, String> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "stdin is not valid UTF-8".to_string())?;
+    parse_forge_comment(text)
+}
+
 fn cmd_verify_forge_comment(args: &[String]) -> Result<i32, String> {
-    cmd_verify_boundary(args, "verify-forge-comment", "bolt:v1", true, parse_forge_comment, check_forge_comment)
+    cmd_verify_boundary(args, "verify-forge-comment", "bolt:v1", true, parse_forge_comment_input, check_forge_comment)
 }
 
 fn cmd_patch_headers(args: &[String]) -> Result<i32, String> {
@@ -603,7 +612,7 @@ fn cmd_patch_headers(args: &[String]) -> Result<i32, String> {
 }
 
 fn cmd_verify_patch_headers(args: &[String]) -> Result<i32, String> {
-    cmd_verify_boundary(args, "verify-patch-headers", "X-Bolt-*", false, parse_patch_headers, check_patch_headers)
+    cmd_verify_boundary(args, "verify-patch-headers", "X-Bolt-*", false, parse_patch_headers_bytes, check_patch_headers)
 }
 
 fn cmd_tag_name(args: &[String]) -> Result<i32, String> {
