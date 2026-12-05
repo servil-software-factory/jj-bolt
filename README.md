@@ -26,7 +26,7 @@ cargo install --git https://github.com/servil-software-factory/jj-bolt --locked
 jj-bolt enable --with-template
 ```
 
-`jj-bolt enable` sets two entries in your `jj` config (`~/.config/jj/config.toml`, or pass `--repo` for one repository), and `--with-template` adds the recommended 3-line `bolt_badge` log template so `+blake3-` pinned refs and `Bolt-*` trailers show `[bolt]` natively in `jj log`, `jjui`, and `lazyjj`:
+`jj-bolt enable` sets two entries in your `jj` config (`~/.config/jj/config.toml`, or pass `--repo` for one repository), and `--with-template` adds the `bolt_badge` log template so `+blake3-` pinned refs and `Bolt-*` trailers display a visual `[bolt]` cue in `jj log`, `jjui`, and `lazyjj` (use `jj bolt log` or `jj bolt check` for cryptographic verification):
 
 ```toml
 [git]
@@ -59,16 +59,16 @@ jj bolt log [-r <revset>]                           # verify invisible bolt-tree
 jj bolt id [<rev>]                                  # print verified canonical 64-hex BLAKE3 ID (default: @)
 jj bolt check [<rev>] [--expect <64-hex>] [--no-shallow]
 jj bolt coverage [--verbose]                        # summarize ref tips carrying BLAKE3 headers
-jj bolt policy --missing ignore|warn|error [--local | --global]
+jj bolt policy --missing ignore|warn|error [--repo | --user]  # --local/--global also accepted
 jj bolt version
 
 # Cross-boundary smuggling (see BOUNDARIES.md for full workflows & honest downsides):
 jj bolt forge-comment [<rev>] [--upsert]            # invisible `<!-- bolt:v1 ... -->` Markdown comment for PRs
-jj bolt verify-forge-comment [<rev>] [--tree-only]  # verify PR comment (use --tree-only for Squash & Merge!)
+jj bolt verify-forge-comment [<rev>] [--tree-only] [--text <md>]  # verify PR comment (use --tree-only for Squash & Merge!)
 jj bolt patch-headers [<rev>]                       # RFC 5322 `X-Bolt-*` email headers for format-patch / git am
 jj bolt verify-patch-headers [<rev>] [--tree-only]  # verify `X-Bolt-*` patch headers from stdin
 jj bolt tag-name <tag> [<rev>]                      # `<tag>+blake3-<64-hex>` digest-bound tag / SemVer metadata
-jj bolt release-meta [<rev>] [--format all|oci|intoto|cargo|pyproject|json]
+jj bolt release-meta [<rev>] [--format all|oci|intoto|cargo|pyproject|json]  # json aliases intoto
 ```
 
 See **[WHY.md](WHY.md)** for the full motivation & mixed-team story, **[BOUNDARIES.md](BOUNDARIES.md)** for `jj` TUIs (`jjui`/`lazyjj`), GitHub/GitLab Squash & Merge PRs, RFC 5322 email patches, digest-bound tags, OCI containers, in-toto/SLSA `DigestSet`s, Cargo `[package.metadata.bolt]`, and Python `[tool.bolt]`, and **[`examples/bolt-forge-verify.yml`](examples/bolt-forge-verify.yml)** for a ready-to-use GitHub Actions workflow.
@@ -80,7 +80,8 @@ Read these before relying on `jj-bolt`:
 - **Stamping happens on `jj git push`, not locally:** local unpushed commits in `jj` remain plain until pushed (avoiding overhead and stale headers while rewriting drafts).
 - **Commit OID changes on push (and amend-before-fetch workflow note):** because `bolt-*` headers are added on push, the pushed commit gets a new Git object ID (SHA-1 or SHA-256) while keeping the same `jj` `change-id`. Your next `jj git fetch` automatically evolves your local commit(s) to the pushed Git OID with zero divergence **when you haven't rewritten the commit in between**. If you amend a pushed commit *before* running `jj git fetch`, `jj` will see both your local rewrite and the remote stamped commit as divergent copies of the same change; to avoid that, either run `jj git fetch` before amending a pushed commit or run `jj git push` again first. (Back-to-back pushes and `jj git push --deleted` before fetching work transparently via local lease translation in `<git-dir>/jj-bolt-state`.)
 - **Colocated plain `git fetch`:** in a colocated repo, `jj-bolt` intercepts `jj git fetch` / `jj git push`, not direct `git fetch` / `git pull` commands. If you also run plain `git` commands in a colocated repo, enable [`git-bolt`](https://github.com/servil-software-factory/git-bolt) (`git bolt enable --local`) alongside `jj-bolt`.
-- **Signed commits (`gpgsig` / `gpgsig-sha256`):** left untouched so existing cryptographic signatures are never invalidated (if `git.sign-on-push = true` signs every commit, no `bolt-*` headers are attached).
+- **Signed commits (`gpgsig` / `gpgsig-sha256`):** signed commits — and all of their unpushed ancestors in the same push batch — are left untouched so existing cryptographic signatures are never invalidated (if `git.sign-on-push = true` signs every commit, no `bolt-*` headers are attached).
+- **Shallow clones over plain history:** if a push reaches a `.git/shallow` boundary over unstamped (pre-bolt) history, `jj-bolt` cannot compute canonical parent digests without fabricating incompatible IDs; it warns and pushes unstamped under `ignore`/`warn`, and fails closed under `bolt.missing = error`.
 - **Default `bolt.missing = ignore`:** catches tampering against any commit that retains `bolt-*` headers (including historical commits anchored by later carrying commits), but an attacker controlling a mirror can strip headers from a branch tip unless you opt into `jj bolt policy --missing error` or digest-bound `+blake3-<64-hex>` ref names.
 - **Native SHA-256 Git repos:** `jj-bolt-git` verifies and stamps SHA-256 repositories with 64-hex Git OIDs; the canonical BLAKE3 identity remains 64-hex BLAKE3 in both formats. `jj git clone --object-hash sha256 <remote>` is required for the initial clone because `jj` must create a matching SHA-256 object store before invoking the Git shim.
 - **Environment overrides:** `JJ_BOLT_REAL_GIT` overrides which underlying `git` binary the shim invokes; `JJ_BOLT_SKIP_HOOK=1` bypasses shim verification and stamping (for emergency recovery only).

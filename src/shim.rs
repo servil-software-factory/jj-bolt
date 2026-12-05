@@ -43,6 +43,15 @@ pub enum MissingPolicy {
 }
 
 impl MissingPolicy {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "ignore" => Ok(Self::Ignore),
+            "warn" => Ok(Self::Warn),
+            "error" => Ok(Self::Error),
+            other => Err(format!("invalid bolt.missing value {other:?}; expected ignore, warn, or error")),
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Ignore => "ignore",
@@ -55,11 +64,16 @@ impl MissingPolicy {
 /// Read and strictly validate `bolt.missing` (`ignore` | `warn` | `error`, default `ignore`).
 pub fn load_missing_policy(repo: &GitRepo) -> Result<MissingPolicy, String> {
     let raw = repo.config_get_checked("bolt.missing")?.unwrap_or_else(|| "ignore".into());
-    match raw.as_str() {
-        "ignore" => Ok(MissingPolicy::Ignore),
-        "warn" => Ok(MissingPolicy::Warn),
-        "error" => Ok(MissingPolicy::Error),
-        other => Err(format!("invalid bolt.missing config {other:?}")),
+    MissingPolicy::parse(&raw)
+}
+
+/// Enforce `bolt.missing` for an unpinned ref whose tip carries no BLAKE3 headers.
+/// Returns `Ok(Some(warning))` under `Warn`, `Ok(None)` under `Ignore`, or `Err` under `Error`.
+pub(crate) fn enforce_missing_policy(policy: MissingPolicy, refname: &str) -> Result<Option<String>, String> {
+    match policy {
+        MissingPolicy::Ignore => Ok(None),
+        MissingPolicy::Warn => Ok(Some(format!("ref {} has no BLAKE3 bolt headers", sanitize_for_tty(refname)))),
+        MissingPolicy::Error => Err(format!("ref {} has no BLAKE3 bolt headers (bolt.missing=error)", sanitize_for_tty(refname))),
     }
 }
 
@@ -90,25 +104,24 @@ pub fn resolve_real_git() -> Result<PathBuf, String> {
 
 /// Parsed global Git flags and subcommand position.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GitInvocation {
+pub(crate) struct GitInvocation {
     pub git_dir: Option<PathBuf>,
     pub chdir: Option<PathBuf>,
-    pub subcmd: Option<OsString>,
-    pub subcmd_idx: Option<usize>,
+    pub subcmd: Option<(usize, OsString)>,
 }
 
 /// Parse Git's top-level options before the subcommand.
-pub fn parse_git_invocation(args: &[OsString]) -> GitInvocation {
+pub(crate) fn parse_git_invocation(args: &[OsString]) -> GitInvocation {
     let mut git_dir: Option<PathBuf> = None;
     let mut chdir: Option<PathBuf> = None;
     let mut i = 0usize;
     while i < args.len() {
         let s = args[i].as_os_str();
         if s == OsStr::new("--") {
-            return GitInvocation { git_dir, chdir, subcmd: None, subcmd_idx: None };
+            return GitInvocation { git_dir, chdir, subcmd: None };
         }
         if !s.as_bytes().starts_with(b"-") {
-            return GitInvocation { git_dir, chdir, subcmd: Some(s.to_os_string()), subcmd_idx: Some(i) };
+            return GitInvocation { git_dir, chdir, subcmd: Some((i, s.to_os_string())) };
         }
         if s == OsStr::new("--git-dir") {
             if let Some(v) = args.get(i + 1) {
@@ -126,7 +139,7 @@ pub fn parse_git_invocation(args: &[OsString]) -> GitInvocation {
                 i += 2;
                 continue;
             }
-        } else if matches!(s.to_str(), Some("-c" | "--work-tree" | "--namespace" | "--super-prefix")) {
+        } else if matches!(s.to_str(), Some("-c" | "--work-tree" | "--namespace" | "--super-prefix" | "--config-env" | "--attr-source")) {
             i += 2;
             continue;
         } else if let Some(v) = s.as_bytes().strip_prefix(b"--git-dir=") {
@@ -134,7 +147,7 @@ pub fn parse_git_invocation(args: &[OsString]) -> GitInvocation {
         }
         i += 1;
     }
-    GitInvocation { git_dir, chdir, subcmd: None, subcmd_idx: None }
+    GitInvocation { git_dir, chdir, subcmd: None }
 }
 
 /// One byte-oriented parsed line from `git fetch --porcelain`.
@@ -162,34 +175,62 @@ impl FetchPorcelainUpdate {
 /// parseable ref update (for rollback even on partial corruption) while
 /// reporting the first malformed line error (if any) so callers fail closed.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct FetchPorcelainParse {
+pub(crate) struct FetchPorcelainParse {
     pub updates: Vec<FetchPorcelainUpdate>,
     pub first_error: Option<String>,
 }
 
-/// Parse one Git object ID token, accepting both SHA-1 (40 hex) and SHA-256
-/// (64 hex) widths. `expected` forces a specific repository format when known.
-fn parse_oid_token(token: &[u8], expected: Option<ObjectFormat>) -> Option<GitOid> {
+impl FetchPorcelainParse {
+    /// Fail closed on any malformed line or non-UTF-8 destination refname.
+    pub(crate) fn check_strict(&self) -> Result<(), String> {
+        if let Some(err) = &self.first_error {
+            return Err(err.clone());
+        }
+        for u in &self.updates {
+            let _ = u.dst_ref_str()?;
+        }
+        Ok(())
+    }
+}
+
+/// Parse one Git object ID token, accepting both SHA-1 (40 hex) and SHA-256 (64 hex) widths.
+fn parse_oid_token(token: &[u8]) -> Option<GitOid> {
     let s = std::str::from_utf8(token).ok()?;
-    let fmt = match expected {
-        Some(fmt) => fmt,
-        None => match token.len() {
-            40 => ObjectFormat::Sha1,
-            64 => ObjectFormat::Sha256,
-            _ => return None,
-        },
+    let fmt = match token.len() {
+        40 => ObjectFormat::Sha1,
+        64 => ObjectFormat::Sha256,
+        _ => return None,
     };
     GitOid::from_hex(s, fmt).ok()
+}
+
+fn parse_fetch_porcelain_line(line: &[u8], line_no: usize) -> Result<FetchPorcelainUpdate, String> {
+    // Minimum SHA-1 line: "<flag> <40> <40> <1+>" = 85 bytes. SHA-256 lines are longer.
+    if line.len() < 85 || line[1] != b' ' {
+        return Err(format!("malformed fetch porcelain line {line_no}"));
+    }
+    let old_start = 2usize;
+    let old_end =
+        line[old_start..].iter().position(|&b| b == b' ').map(|p| old_start + p).ok_or_else(|| format!("malformed fetch porcelain line {line_no}"))?;
+    let new_start = old_end + 1;
+    let new_end =
+        line[new_start..].iter().position(|&b| b == b' ').map(|p| new_start + p).ok_or_else(|| format!("malformed fetch porcelain line {line_no}"))?;
+    let flag = line[0];
+    let old_res = parse_oid_token(&line[old_start..old_end]);
+    let new_res = parse_oid_token(&line[new_start..new_end]);
+    let dst_ref = &line[new_end + 1..];
+    match (old_res, new_res) {
+        (Some(old_oid), Some(new_oid)) if old_oid.format() == new_oid.format() && !dst_ref.is_empty() => {
+            Ok(FetchPorcelainUpdate { flag, old_oid, new_oid, dst_ref: dst_ref.to_vec() })
+        }
+        _ => Err(format!("malformed OIDs on fetch porcelain line {line_no}")),
+    }
 }
 
 /// Parse `git fetch --porcelain` lines (`<flag> <old> <new> <refname>`) as raw
 /// bytes so non-UTF-8 refnames never abort collection of mutated refs needed
 /// for rollback. OID width follows the repository's object format (SHA-1 or SHA-256).
-pub fn parse_fetch_porcelain_bytes(stdout: &[u8]) -> FetchPorcelainParse {
-    parse_fetch_porcelain_bytes_for_format(stdout, None)
-}
-
-fn parse_fetch_porcelain_bytes_for_format(stdout: &[u8], expected: Option<ObjectFormat>) -> FetchPorcelainParse {
+pub(crate) fn parse_fetch_porcelain_bytes(stdout: &[u8]) -> FetchPorcelainParse {
     let mut updates = Vec::new();
     let mut first_error: Option<String> = None;
 
@@ -198,39 +239,10 @@ fn parse_fetch_porcelain_bytes_for_format(stdout: &[u8], expected: Option<Object
         if line.is_empty() {
             continue;
         }
-        // Minimum SHA-1 line: "<flag> <40> <40> <1+>" = 85 bytes. SHA-256 lines are longer.
-        if line.len() < 85 || line[1] != b' ' {
-            if first_error.is_none() {
-                first_error = Some(format!("malformed fetch porcelain line {}", idx + 1));
-            }
-            continue;
-        }
-        let old_start = 2usize;
-        let Some(old_end) = line[old_start..].iter().position(|&b| b == b' ').map(|p| old_start + p) else {
-            if first_error.is_none() {
-                first_error = Some(format!("malformed fetch porcelain line {}", idx + 1));
-            }
-            continue;
-        };
-        let new_start = old_end + 1;
-        let Some(new_end) = line[new_start..].iter().position(|&b| b == b' ').map(|p| new_start + p) else {
-            if first_error.is_none() {
-                first_error = Some(format!("malformed fetch porcelain line {}", idx + 1));
-            }
-            continue;
-        };
-        let flag = line[0];
-        let old_res = parse_oid_token(&line[old_start..old_end], expected);
-        let new_res = parse_oid_token(&line[new_start..new_end], expected);
-        let dst_ref = &line[new_end + 1..];
-        match (old_res, new_res) {
-            (Some(old_oid), Some(new_oid)) if old_oid.format() == new_oid.format() && !dst_ref.is_empty() => {
-                updates.push(FetchPorcelainUpdate { flag, old_oid, new_oid, dst_ref: dst_ref.to_vec() });
-            }
-            _ => {
-                if first_error.is_none() {
-                    first_error = Some(format!("malformed OIDs on fetch porcelain line {}", idx + 1));
-                }
+        match parse_fetch_porcelain_line(line, idx + 1) {
+            Ok(u) => updates.push(u),
+            Err(e) => {
+                first_error.get_or_insert(e);
             }
         }
     }
@@ -240,14 +252,10 @@ fn parse_fetch_porcelain_bytes_for_format(stdout: &[u8], expected: Option<Object
 
 /// Strictly parse `git fetch --porcelain` lines, failing closed on any malformed
 /// or non-UTF-8 line.
-pub fn parse_fetch_porcelain(stdout: &[u8]) -> Result<Vec<FetchPorcelainUpdate>, String> {
+#[cfg(test)]
+pub(crate) fn parse_fetch_porcelain(stdout: &[u8]) -> Result<Vec<FetchPorcelainUpdate>, String> {
     let parsed = parse_fetch_porcelain_bytes(stdout);
-    if let Some(err) = parsed.first_error {
-        return Err(err);
-    }
-    for u in &parsed.updates {
-        let _ = u.dst_ref_str()?;
-    }
+    parsed.check_strict()?;
     Ok(parsed.updates)
 }
 
@@ -266,15 +274,15 @@ pub fn run_shim(args: &[OsString]) -> i32 {
     }
 
     let inv = parse_git_invocation(args);
-    match inv.subcmd.as_deref() {
-        Some(s) if s == OsStr::new("fetch") => match handle_fetch(&real_git, args, &inv) {
+    match &inv.subcmd {
+        Some((_, s)) if s == OsStr::new("fetch") => match handle_fetch(&real_git, args, &inv) {
             Ok(code) => code,
             Err(e) => {
                 eprintln!("jj-bolt: error: {e}");
                 1
             }
         },
-        Some(s) if s == OsStr::new("push") => match handle_push(&real_git, args, &inv) {
+        Some((sub_idx, s)) if s == OsStr::new("push") => match handle_push(&real_git, args, &inv, *sub_idx) {
             Ok(code) => code,
             Err(e) => {
                 eprintln!("jj-bolt: error: {e}");
@@ -331,9 +339,6 @@ fn resolve_target_dir(inv: &GitInvocation) -> Option<PathBuf> {
     inv.chdir.clone()
 }
 
-/// Build a `git` command targeting the same repository as `inv`, using `--git-dir`
-/// whenever `--git-dir` (or `GIT_DIR`) was supplied so `safe.bareRepository=explicit`
-/// never fails repository discovery on non-colocated `jj` stores (H1).
 /// Construct a Git subprocess with repository/object-store environment
 /// overrides removed. Intended repository selection is re-added explicitly
 /// by the caller (`git_cmd_for_inv`, `resolve_git_dir_abs`, rollback, etc.).
@@ -346,6 +351,9 @@ fn scrubbed_git_cmd(real_git: &Path) -> Command {
     cmd
 }
 
+/// Build a `git` command targeting the same repository as `inv`, using `--git-dir`
+/// whenever `--git-dir` (or `GIT_DIR`) was supplied so `safe.bareRepository=explicit`
+/// never fails repository discovery on non-colocated `jj` stores (H1).
 fn git_cmd_for_inv(real_git: &Path, inv: &GitInvocation) -> Command {
     let mut cmd = scrubbed_git_cmd(real_git);
     if let Some(resolved) = inv.joined_git_dir() {
@@ -387,7 +395,7 @@ fn handle_fetch(real_git: &Path, args: &[OsString], inv: &GitInvocation) -> Resu
         return Ok(targeted_passthrough(real_git, inv, args));
     }
 
-    let git_dir_abs = resolve_git_dir_abs(real_git, inv);
+    let git_dir_abs = resolve_git_dir_abs(real_git, inv).ok_or_else(|| "could not resolve target Git directory for fetch rollback".to_string())?;
 
     let out = git_cmd_for_inv(real_git, inv)
         .args(args)
@@ -401,10 +409,8 @@ fn handle_fetch(real_git: &Path, args: &[OsString], inv: &GitInvocation) -> Resu
     let parsed = parse_fetch_porcelain_bytes(&out.stdout);
     let mutated_refs: Vec<&FetchPorcelainUpdate> = parsed.updates.iter().filter(|u| is_mutated_fetch_line(u)).collect();
     let rollback = || {
-        if let Some(gd) = &git_dir_abs
-            && !mutated_refs.is_empty()
-        {
-            rollback_fetched_refs(real_git, gd, &mutated_refs);
+        if !mutated_refs.is_empty() {
+            rollback_fetched_refs(real_git, &git_dir_abs, &mutated_refs);
         }
     };
 
@@ -418,18 +424,13 @@ fn handle_fetch(real_git: &Path, args: &[OsString], inv: &GitInvocation) -> Resu
     // error triggers `rollback()` so no early exit can ever leave unverified refs behind.
     let mut warnings: Vec<String> = Vec::new();
     let check_res: Result<(), String> = (|| {
-        if let Some(parse_err) = parsed.first_error {
-            return Err(parse_err);
-        }
-        for u in &parsed.updates {
-            let _ = u.dst_ref_str()?;
-        }
+        parsed.check_strict()?;
         let verify_targets: Vec<&FetchPorcelainUpdate> =
             parsed.updates.iter().filter(|u| matches!(u.flag, b' ' | b'+' | b'*' | b't') && !u.new_oid.is_zero()).collect();
         if verify_targets.is_empty() {
             return Ok(());
         }
-        let mut repo = GitRepo::open(git_dir_abs.as_deref())?;
+        let mut repo = GitRepo::open(Some(&git_dir_abs))?;
         if let Some(bad) = parsed.updates.iter().find(|u| u.old_oid.format() != repo.object_format || u.new_oid.format() != repo.object_format) {
             return Err(format!(
                 "git fetch --porcelain OID format for {} does not match repository object format {}",
@@ -500,16 +501,11 @@ fn verify_fetched_ref(
     let Some(carries) = verify_ref_tip(repo, ctx, session, dst_ref, &u.new_oid, pin.as_ref())? else {
         return Ok(());
     };
-    if !carries && pin.is_none() {
-        match missing_policy {
-            MissingPolicy::Ignore => {}
-            MissingPolicy::Warn => {
-                warnings.push(format!("ref {} has no BLAKE3 bolt headers", sanitize_for_tty(dst_ref)));
-            }
-            MissingPolicy::Error => {
-                return Err(format!("ref {} has no BLAKE3 bolt headers (bolt.missing=error)", sanitize_for_tty(dst_ref)));
-            }
-        }
+    if !carries
+        && pin.is_none()
+        && let Some(warning) = enforce_missing_policy(*missing_policy, dst_ref)?
+    {
+        warnings.push(warning);
     }
     Ok(())
 }
@@ -665,11 +661,7 @@ fn list_unpushed_commits(real_git: &Path, git_dir: &Path, remote: &str, tip: &Gi
     Ok(commits)
 }
 
-/// Return `true` iff `commit_oid` or any reachable plain (non-bolt-carrying)
-/// ancestor sits at a `.git/shallow` boundary whose parent object is missing
-/// from this shallow clone (M2). Canonical BLAKE3 commit digests cannot be
-/// computed past a truncated plain ancestor without fabricating incompatible
-/// digests.
+/// Load `.git/shallow` graft OIDs using `repo.object_format` (both SHA-1 and SHA-256).
 fn load_shallow_oids(repo: &GitRepo) -> Result<HashSet<GitOid>, String> {
     let path = repo.common_dir.join("shallow");
     let raw = match fs::read_to_string(&path) {
@@ -687,6 +679,11 @@ fn load_shallow_oids(repo: &GitRepo) -> Result<HashSet<GitOid>, String> {
     Ok(out)
 }
 
+/// Return `true` iff `start_oid` or any reachable plain (non-bolt-carrying)
+/// ancestor sits at a `.git/shallow` boundary whose parent object is missing
+/// from this shallow clone (M2). Canonical BLAKE3 commit digests cannot be
+/// computed past a truncated plain ancestor without fabricating incompatible
+/// digests.
 fn has_plain_shallow_boundary(repo: &mut GitRepo, shallow: &HashSet<GitOid>, start_oid: &GitOid) -> Result<bool, String> {
     if shallow.is_empty() {
         return Ok(false);
@@ -745,13 +742,18 @@ fn verify_final_tip_before_push(repo: &mut GitRepo, ctx: &ContextKeys, session: 
     Ok(())
 }
 
+struct PushRefspec {
+    arg_idx: usize,
+    force: bool,
+    tip_oid: GitOid,
+    dst_ref: String,
+    chain: Vec<GitOid>,
+}
+
 /// Stamp unsigned unpushed commits on `jj git push`, verify every stamped or
 /// already-carrying tip before uploading, and translate `--force-with-lease`
 /// (including deletions).
-fn handle_push(real_git: &Path, args: &[OsString], inv: &GitInvocation) -> Result<i32, String> {
-    let Some(sub_idx) = inv.subcmd_idx else {
-        return Ok(targeted_passthrough(real_git, inv, args));
-    };
+fn handle_push(real_git: &Path, args: &[OsString], inv: &GitInvocation, sub_idx: usize) -> Result<i32, String> {
     let push_args = &args[sub_idx + 1..];
     if push_args.iter().any(|a| a == "--dry-run" || a == "-n") {
         return Ok(targeted_passthrough(real_git, inv, args));
@@ -768,14 +770,14 @@ fn handle_push(real_git: &Path, args: &[OsString], inv: &GitInvocation) -> Resul
 
     let mut leases_by_ref: HashMap<String, GitOid> = HashMap::new();
     let mut lease_args: Vec<(usize, String, GitOid)> = Vec::new();
-    let mut refspecs: Vec<(usize, bool, GitOid, String, Vec<GitOid>)> = Vec::new();
+    let mut refspecs: Vec<PushRefspec> = Vec::new();
     for (idx, a) in push_args.iter().enumerate() {
         if let Some(s) = a.to_str() {
             if let Some((dst_ref, oid)) = parse_lease_arg(s, repo.object_format) {
                 leases_by_ref.insert(dst_ref.to_owned(), oid);
                 lease_args.push((idx, dst_ref.to_owned(), oid));
             } else if let Some((force, tip_oid, dst_ref)) = parse_oid_refspec(s, repo.object_format) {
-                refspecs.push((idx, force, tip_oid, dst_ref.to_owned(), Vec::new()));
+                refspecs.push(PushRefspec { arg_idx: idx, force, tip_oid, dst_ref: dst_ref.to_owned(), chain: Vec::new() });
             }
         }
     }
@@ -801,21 +803,21 @@ fn handle_push(real_git: &Path, args: &[OsString], inv: &GitInvocation) -> Resul
     // 2. Scope reparenting strictly to commits unpushed to `remote` or previously
     //    stamped for `remote` (M3), never replacing plain history already on `remote`.
     let mut unpushed_union: HashSet<GitOid> = HashSet::new();
-    for &mut (_, _, tip_oid, ref dst_ref, ref mut chain_slot) in &mut refspecs {
+    for spec in &mut refspecs {
         let mut excludes = Vec::new();
-        if let Some(l_oid) = leases_by_ref.get(dst_ref) {
+        if let Some(l_oid) = leases_by_ref.get(&spec.dst_ref) {
             if repo.object_info_oid(l_oid).is_ok() {
                 excludes.push(*l_oid);
             }
-            if let Some(mapped) = state.translate_lease(&remote, dst_ref, l_oid)
+            if let Some(mapped) = state.translate_lease(&remote, &spec.dst_ref, l_oid)
                 && repo.object_info_oid(&mapped).is_ok()
             {
                 excludes.push(mapped);
             }
         }
-        let chain = list_unpushed_commits(real_git, &repo.git_dir, &remote, &tip_oid, &excludes)?;
+        let chain = list_unpushed_commits(real_git, &repo.git_dir, &remote, &spec.tip_oid, &excludes)?;
         unpushed_union.extend(chain.iter().copied());
-        *chain_slot = chain;
+        spec.chain = chain;
     }
 
     // M4: Build parent links within `unpushed_union` and freeze every signed commit
@@ -862,8 +864,8 @@ fn handle_push(real_git: &Path, args: &[OsString], inv: &GitInvocation) -> Resul
         }
     }
 
-    for (arg_idx, force, tip_oid, dst_ref, chain) in refspecs {
-        for orig_oid in chain {
+    for spec in refspecs {
+        for orig_oid in spec.chain {
             if frozen_by_signature.contains(&orig_oid) {
                 continue;
             }
@@ -878,6 +880,8 @@ fn handle_push(real_git: &Path, args: &[OsString], inv: &GitInvocation) -> Resul
             }
             let parsed = parse_commit_oid(raw.clone(), repo.object_format).map_err(|e| e.message)?;
             let reparented = reparent_raw_commit(&raw, &remote_commits, repo.object_format);
+            // If already carrying and no parent changed, leave as-is (verified below).
+            // If reparented, canonical b3_commit strips bolt-* headers so bolt-parent digests stay valid.
             if matches!(parsed.class, CommitClassOid::Carrying { .. }) && reparented.is_none() {
                 continue;
             }
@@ -887,7 +891,7 @@ fn handle_push(real_git: &Path, args: &[OsString], inv: &GitInvocation) -> Resul
             if has_plain_shallow_boundary(&mut repo, &shallow_oids, &target_oid)? {
                 let msg = format!(
                     "cannot compute canonical BLAKE3 parent commitment for ref {} past .git/shallow boundary on plain (pre-bolt) history (run `git fetch --unshallow` or wait until upstream carries bolt-* headers)",
-                    sanitize_for_tty(&dst_ref)
+                    sanitize_for_tty(&spec.dst_ref)
                 );
                 match missing_policy {
                     MissingPolicy::Error => return Err(format!("{msg} (bolt.missing=error)")),
@@ -906,14 +910,15 @@ fn handle_push(real_git: &Path, args: &[OsString], inv: &GitInvocation) -> Resul
                 state.commits.insert((remote.clone(), orig_oid), stamped_oid);
             }
         }
-        let final_tip = if frozen_by_signature.contains(&tip_oid) { tip_oid } else { remote_commits.get(&tip_oid).copied().unwrap_or(tip_oid) };
+        // Frozen commits were filtered out of `remote_commits` above and skipped in the stamping loop.
+        let final_tip = remote_commits.get(&spec.tip_oid).copied().unwrap_or(spec.tip_oid);
         // M5: verify every stamped or already-carrying tip before pushing so
         // jj-bolt can NEVER publish an invalid chain (including signed commits
         // and already-carrying commits that need no rewrite).
-        verify_final_tip_before_push(&mut repo, &ctx, &mut push_verify_session, &final_tip, &dst_ref)?;
-        let force_prefix = if force { "+" } else { "" };
-        new_args[sub_idx + 1 + arg_idx] = OsString::from(format!("{force_prefix}{}:{dst_ref}", final_tip.to_hex()));
-        pushed_refs.insert(dst_ref, (tip_oid, final_tip));
+        verify_final_tip_before_push(&mut repo, &ctx, &mut push_verify_session, &final_tip, &spec.dst_ref)?;
+        let force_prefix = if spec.force { "+" } else { "" };
+        new_args[sub_idx + 1 + spec.arg_idx] = OsString::from(format!("{force_prefix}{}:{}", final_tip.to_hex(), spec.dst_ref));
+        pushed_refs.insert(spec.dst_ref, (spec.tip_oid, final_tip));
     }
 
     let out = git_cmd_for_inv(real_git, inv)
@@ -951,7 +956,7 @@ fn handle_push(real_git: &Path, args: &[OsString], inv: &GitInvocation) -> Resul
 /// Process `git push --porcelain` output: identify succeeded (including `=`
 /// already up-to-date) and deleted destination refs, and rewrite
 /// `<stamped>:<dst_ref>` back to `<orig>:<dst_ref>`.
-pub fn process_push_porcelain(stdout: &[u8], pushed_refs: &HashMap<String, (GitOid, GitOid)>) -> (Vec<u8>, HashSet<String>, HashSet<String>) {
+pub(crate) fn process_push_porcelain(stdout: &[u8], pushed_refs: &HashMap<String, (GitOid, GitOid)>) -> (Vec<u8>, HashSet<String>, HashSet<String>) {
     let Ok(text) = std::str::from_utf8(stdout) else {
         return (stdout.to_vec(), HashSet::new(), HashSet::new());
     };
@@ -995,16 +1000,14 @@ mod tests {
             ["-c", "core.fsmonitor=false", "--git-dir", "/tmp/repo/.git", "fetch", "--porcelain", "origin"].into_iter().map(OsString::from).collect();
         let inv = parse_git_invocation(&args);
         assert_eq!(inv.git_dir, Some(PathBuf::from("/tmp/repo/.git")));
-        assert_eq!(inv.subcmd.as_deref(), Some(OsStr::new("fetch")));
-        assert_eq!(inv.subcmd_idx, Some(4));
+        assert_eq!(inv.subcmd, Some((4, OsString::from("fetch"))));
 
         // Non-UTF-8 Unix paths before the subcommand must not disable fetch/push interception.
         let non_utf8 = OsString::from_vec(b"/tmp/repo-\xff/.git".to_vec());
         let args2 = vec![OsString::from("--git-dir"), non_utf8.clone(), OsString::from("push"), OsString::from("origin")];
         let inv2 = parse_git_invocation(&args2);
         assert_eq!(inv2.git_dir, Some(PathBuf::from(&non_utf8)));
-        assert_eq!(inv2.subcmd.as_deref(), Some(OsStr::new("push")));
-        assert_eq!(inv2.subcmd_idx, Some(2));
+        assert_eq!(inv2.subcmd, Some((2, OsString::from("push"))));
     }
 
     #[test]

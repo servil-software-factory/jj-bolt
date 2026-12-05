@@ -77,7 +77,7 @@ On Nadia's team, **her 30-second Monday setup saves both her bacon and her Git-u
    - The team flips `bolt.missing = error` so headerless fetches fail closed.
    - CI turns on [`examples/bolt-forge-verify.yml`](examples/bolt-forge-verify.yml) to enforce invisible `<!-- bolt:v1 ... -->` provenance across PRs and Squash & Merge.
    - Releases tag commits with `jj bolt tag-name v2.4.0` (`v2.4.0+blake3-<64-hex>`) and stamp containers, in-toto/SLSA attestations, Cargo `[package.metadata.bolt]`, and Python `[tool.bolt]` via `jj bolt release-meta`.
-   - And because every commit already has a SHA-1-free BLAKE3 identity from day one, if the team later moves to a pure-BLAKE3 store (see [`git-bolt` DESIGN.md](https://github.com/servil-software-factory/git-bolt/blob/main/DESIGN.md#one-sha-1-free-blake3-identity-from-day-one)), those commit IDs are already waiting.
+   - And because every commit already has a Git-hash-free BLAKE3 identity from day one (except unmigrated legacy submodule gitlinks; see [`git-bolt` DESIGN.md](https://github.com/servil-software-factory/git-bolt/blob/main/DESIGN.md#one-sha-1-free-blake3-identity-from-day-one)), those commit IDs are already waiting.
 
 ---
 
@@ -87,7 +87,7 @@ We don't sell magic dust. Read these limits before relying on `jj-bolt`:
 
 - **Pre-1.0 experimental:** `jj-bolt` (`0.1.0`) is experimental. It uses `git-bolt` 1.x's frozen `git-bolt-blake3-v1` wire format and context strings, which are stable across `git-bolt` 1.x releases; `jj-bolt` itself has not had an independent human security audit.
 - **Default mode (`bolt.missing = ignore`)** catches tampering on any commit that retains `bolt-*` headers — and on any plain ancestor already locked beneath a carrying commit — while letting a malicious mirror strip headers from an unpinned branch tip until you enable `bolt.missing = error` or `+blake3-` ref pins.
-- **Invisible forge comments (`<!-- bolt:v1 ... -->`)** survive GitHub Squash & Merge cleanly, *but* anyone with PR edit rights (or a compromised forge) can edit a PR body; treat them as cross-forge integrity glue, not an independent signature, unless paired with signed tags or external logs (see [BOUNDARIES.md](BOUNDARIES.md) for all four downsides and mitigations).
+- **Invisible forge comments (`<!-- bolt:v1 ... -->`)** survive GitHub Squash & Merge cleanly, *but* anyone with PR edit rights (or a compromised forge) can edit a PR body; treat them as cross-forge integrity glue, not an independent signature, unless paired with signed tags or external logs (see [BOUNDARIES.md](BOUNDARIES.md) for all downsides and mitigations).
 - **Signed commits (`gpgsig`)** are intentionally left untouched so existing GPG/SSH/X.509 signatures never break.
 - **Native Git object formats:** both SHA-1 (40-hex OIDs) and SHA-256 (64-hex OIDs) repositories are supported end-to-end, including clone, fetch, push, rollback, state, `fsck`, and provenance formats. SHA-256 clones use `jj git clone --object-hash sha256`; the canonical BLAKE3 IDs stay 64-hex regardless of Git's object format.
 

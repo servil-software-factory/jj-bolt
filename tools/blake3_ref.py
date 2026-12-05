@@ -1,10 +1,7 @@
 #!/usr/bin/env python3
-"""Independent pure-Python BLAKE3 reference implementation for release tools
-(BLAKE3 #446).
-
-Used by `tools/b3sum-release.sh`, `tools/crates-release.sh`, and
-`tools/release_artifacts.py` so release `.b3` digests are computed and verified
-independently of the `b3sum` binary under check.
+"""Independent pure-Python BLAKE3 reference implementation for `tools/ci-tools.sh`
+(BLAKE3 #446), so CI tool archives are verified with both SHA-256 and BLAKE3
+without requiring a prebuilt `b3sum` binary.
 
 CLI usage (same two-space output format as `b3sum` and `sha256sum`):
 

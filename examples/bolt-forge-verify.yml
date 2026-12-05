@@ -25,10 +25,13 @@ jobs:
 
       - name: Install jj + jj-bolt (pin --rev to a reviewed commit in production)
         run: |
-          cargo install --locked --git https://github.com/servil-software-factory/jj-bolt --rev acbd79897a926c1c360d7f0d2d44b72a188c2172
+          cargo install --locked --git https://github.com/servil-software-factory/jj-bolt --rev f72a899
           curl -fsSL https://github.com/jj-vcs/jj/releases/download/v0.47.1/jj-v0.47.1-x86_64-unknown-linux-musl.tar.gz -o /tmp/jj.tgz
-          echo "4b3629e3a42a1675b3cf94f6f0f023c6c289811b08e89e22301fc6761775c1ba  /tmp/jj.tgz" | sha256sum -c -
-          tar -xzf /tmp/jj.tgz -C "$HOME/.cargo/bin" ./jj
+          echo "d4b657f622ee50929c8916466dfa3d6a6c17a0a32b50e7b2c793707ec9ebcad7  /tmp/jj.tgz" | sha256sum -c -
+          mkdir -p /tmp/jj-extract "$HOME/.cargo/bin"
+          tar -xzf /tmp/jj.tgz -C /tmp/jj-extract
+          install -m 755 /tmp/jj-extract/jj "$HOME/.cargo/bin/jj"
+          rm -rf /tmp/jj.tgz /tmp/jj-extract
           jj git init --colocate .
 
       - name: Verify full PR provenance (commit + tree + parents)
@@ -44,11 +47,19 @@ jobs:
           fi
 
       - name: Verify squashed tree on main after GitHub Squash & Merge
+        # Note: `--tree-only` matches fast-forward and Squash & Merge commits
+        # (single parent); ordinary 2-parent merge commits combine trees from
+        # both parents and are skipped below.
         if: github.event_name == 'push'
         env:
           GH_TOKEN: ${{ github.token }}
           COMMIT_SHA: ${{ github.sha }}
         run: |
+          parents=$(git rev-list --parents -n 1 "$COMMIT_SHA" | wc -w)
+          if [ "$parents" -gt 2 ]; then
+            echo "::notice::Skipping --tree-only check on multi-parent merge commit $COMMIT_SHA"
+            exit 0
+          fi
           PR_BODY=$(gh api "repos/${{ github.repository }}/commits/${COMMIT_SHA}/pulls" --jq '.[0].body // ""')
           if printf '%s' "$PR_BODY" | grep -q '<!-- bolt:v1 '; then
             printf '%s' "$PR_BODY" | jj-bolt verify-forge-comment "$COMMIT_SHA" --tree-only

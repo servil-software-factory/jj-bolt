@@ -8,9 +8,9 @@ use crate::boundaries::{
     check_forge_comment, check_patch_headers, format_bound_tag, format_forge_comment, format_patch_headers, format_release_meta, parse_forge_comment,
     parse_patch_headers_bytes, upsert_forge_comment, verify_provenance,
 };
-use crate::shim::{MissingPolicy, load_missing_policy, verify_ref_tip};
+use crate::shim::{MissingPolicy, enforce_missing_policy, load_missing_policy, verify_ref_tip};
 use git_bolt::canonical::{ContextKeys, sanitize_for_tty};
-use git_bolt::chain::{VerifySession, verify_commit_chain_in_session_oid};
+use git_bolt::chain::{ChainErrorKind, VerifySession, verify_commit_chain_in_session_oid};
 use git_bolt::git::{GitOid, GitRepo};
 use git_bolt::hex::{agree, decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
 use git_bolt::hooks::{format_verify_report_oid_human, inspect_revision_oid, set_missing_policy};
@@ -222,7 +222,7 @@ fn cmd_enable(args: &[String]) -> Result<i32, String> {
     set_if_absent_managed(sf, "aliases.bolt", "[\"util\", \"exec\", \"--\", \"jj-bolt\"]", "jj-bolt.managed-alias")?;
 
     if with_template {
-        jj_cmd(&["config", "set", sf, "template-aliases.'bolt_badge(c)'", BOLT_BADGE_ALIAS])?;
+        set_if_absent_managed(sf, "template-aliases.'bolt_badge(c)'", BOLT_BADGE_ALIAS, "jj-bolt.managed-badge-alias")?;
         set_if_absent_managed(sf, "templates.log", BOLT_LOG_TEMPLATE, "jj-bolt.managed-log-template")?;
     }
 
@@ -244,9 +244,7 @@ fn cmd_disable(args: &[String]) -> Result<i32, String> {
 
     unset_if_managed(sf, "aliases.bolt", "jj-bolt.managed-alias");
     unset_if_managed(sf, "templates.log", "jj-bolt.managed-log-template");
-    if jj_config_get_in_scope(sf, "template-aliases.'bolt_badge(c)'").is_some() {
-        let _ = jj_cmd(&["config", "unset", sf, "template-aliases.'bolt_badge(c)'"]);
-    }
+    unset_if_managed(sf, "template-aliases.'bolt_badge(c)'", "jj-bolt.managed-badge-alias");
 
     println!("Disabled jj-bolt ({} jj config cleaned).", sf.trim_start_matches('-'));
     Ok(0)
@@ -303,14 +301,11 @@ fn cmd_fsck(args: &[String]) -> Result<i32, String> {
         checked += 1;
         if carries {
             carrying_tips += 1;
-        } else if !pinned && !is_local_jj_ref(is_bare, refname) {
-            match policy {
-                MissingPolicy::Ignore => {}
-                MissingPolicy::Warn => eprintln!("jj-bolt: warning: ref {} carries no BLAKE3 headers", sanitize_for_tty(refname)),
-                MissingPolicy::Error => {
-                    return Err(format!("ref {} has no BLAKE3 bolt headers (bolt.missing=error)", sanitize_for_tty(refname)));
-                }
-            }
+        } else if !pinned
+            && !is_local_jj_ref(is_bare, refname)
+            && let Some(warning) = enforce_missing_policy(policy, refname)?
+        {
+            eprintln!("jj-bolt: warning: {warning}");
         }
         Ok(())
     })?;
@@ -416,9 +411,12 @@ fn cmd_log(args: &[String]) -> Result<i32, String> {
                 let b3 = rep.digest.map(|d| to_hex(&d)[..12].to_owned()).unwrap_or_else(|| "????????????".into());
                 (if rep.tip_carries_lines { "bolt" } else { "plain" }, b3)
             }
-            Err(_) => {
+            Err(e) => {
                 had_tamper = true;
-                ("FAIL", "MISMATCH    ".to_owned())
+                match e.kind {
+                    ChainErrorKind::Incomplete | ChainErrorKind::ShallowBoundary | ChainErrorKind::StoreFailure => ("INCOM", "INCOMPLETE  ".to_owned()),
+                    _ => ("FAIL", "MISMATCH    ".to_owned()),
+                }
             }
         };
         let bm_part = if bm_s.is_empty() { String::new() } else { format!(" [{bm_s}]") };
@@ -486,18 +484,16 @@ fn cmd_policy(args: &[String]) -> Result<i32, String> {
         return Err("cannot pass both --global and --local".into());
     }
     let pol = missing.ok_or("usage: jj-bolt policy --missing ignore|warn|error [--local | --global]")?;
+    let parsed_pol = MissingPolicy::parse(&pol)?;
     if global {
-        set_missing_policy(true, &pol)?;
+        set_missing_policy(true, parsed_pol.as_str())?;
     } else {
         let git_root = find_jj_git_root()?;
-        if !matches!(pol.as_str(), "ignore" | "warn" | "error") {
-            return Err(format!("invalid bolt.missing value {pol:?}; expected ignore, warn, or error"));
-        }
         let real_git = crate::shim::resolve_real_git()?;
         let out = Command::new(&real_git)
             .arg("--git-dir")
             .arg(&git_root)
-            .args(["config", "--local", "bolt.missing", &pol])
+            .args(["config", "--local", "bolt.missing", parsed_pol.as_str()])
             .output()
             .map_err(|e| format!("git config failed: {e}"))?;
         if !out.status.success() {
