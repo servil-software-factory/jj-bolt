@@ -73,9 +73,12 @@ Automate verification in CI across both PR pushes and Squash & Merge using the r
 ```sh
 jj bolt patch-headers @-
 # X-Bolt-Version: 1
-# X-Bolt-Commit: blake3 <64-hex>
-# X-Bolt-Tree: blake3 <64-hex>
-# X-Bolt-Parent: blake3 <64-hex>
+# X-Bolt-Commit: blake3
+#  <64-hex>
+# X-Bolt-Tree: blake3
+#  <64-hex>
+# X-Bolt-Parent: blake3
+#  <64-hex>
 ```
 
 Verify an emailed patch against the exact commit or against a rebased/applied `git am` commit (`--tree-only`):
@@ -85,7 +88,7 @@ jj bolt verify-patch-headers main < 0001-fix.patch
 jj bolt verify-patch-headers main --tree-only < 0001-fix.patch
 ```
 
-The parser stops strictly at the first blank header-body separator line so patch body text cannot spoof `X-Bolt-*` headers.
+Headers are emitted folded below 78 columns per RFC 5322 (unfolded single-line headers are also accepted), and the parser operates on raw bytes up to the first blank header-body separator line so binary or non-UTF-8 patch bodies never break verification and body text cannot spoof `X-Bolt-*` headers.
 
 ---
 
@@ -93,7 +96,7 @@ The parser stops strictly at the first blank header-body separator line so patch
 
 ### Digest-bound release tags (`<tag>+blake3-<64-hex>`)
 
-Valid Git tag AND valid SemVer build metadata — enforced automatically on `jj git fetch`, `git fetch`, `check`, and `fsck` regardless of `bolt.missing`:
+Valid Git tag refname — and valid SemVer build metadata whenever `<tag>` is a SemVer version/pre-release without existing `+` metadata — enforced automatically on `jj git fetch`, `git fetch`, `check`, and `fsck` regardless of `bolt.missing`:
 
 ```sh
 TAG=$(jj bolt tag-name v1.0.0 main)

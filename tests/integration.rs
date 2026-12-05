@@ -374,6 +374,102 @@ fn native_sha256_shallow_plain_boundary_warns_without_fabricating_chain() {
 }
 
 #[test]
+fn push_rejects_local_forged_carrying_commit_and_stamps_force_refspecs() {
+    let root = temp_dir("push-forged-and-force");
+    let (up, c1_oid) = create_upstream_with_carrying_commit(&root);
+    let home = root.join("bob-home");
+    setup_jj_user(&home);
+
+    let bob = root.join("bob");
+    run_jj(&root, &home, &["git", "clone", up.to_str().unwrap(), bob.to_str().unwrap()]);
+
+    // 1. Seed a locally present syntactically carrying commit whose bolt-tree digest is forged.
+    // Even though it already carries headers (so stamping does not rewrite it), pushing it
+    // through jj-bolt-git MUST fail closed and never publish the invalid chain to upstream.
+    let mut bob_repo = GitRepo::open(Some(&bob)).unwrap();
+    let (_, raw_c1) = bob_repo.read_object(&c1_oid).unwrap();
+    let raw_s = String::from_utf8(raw_c1).unwrap();
+    let mut forged = String::new();
+    let mut replaced = false;
+    for line in raw_s.lines() {
+        if let Some(rest) = line.strip_prefix("bolt-tree blake3 ") {
+            let tree_hex = rest.split(' ').next().unwrap();
+            forged.push_str(&format!("bolt-tree blake3 {tree_hex} {}\n", "00".repeat(32)));
+            replaced = true;
+        } else {
+            forged.push_str(line);
+            forged.push('\n');
+        }
+    }
+    assert!(replaced, "expected bolt-tree line on carrying commit");
+    let forged_oid = bob_repo.hash_object_write(ObjKind::Commit, forged.as_bytes()).unwrap();
+
+    let forged_push = Command::new(jj_bolt_git_bin())
+        .args([
+            "--git-dir",
+            bob.join(".git").to_str().unwrap(),
+            "push",
+            "--porcelain",
+            "--no-verify",
+            "--",
+            "origin",
+            &format!("{}:refs/heads/forged", to_hex(&forged_oid)),
+        ])
+        .env("HOME", &home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(!forged_push.status.success(), "pushing a locally forged carrying commit must fail closed");
+    let forged_err = String::from_utf8_lossy(&forged_push.stderr);
+    assert!(forged_err.contains("mismatch"), "expected mismatch diagnostic, got:\n{forged_err}");
+    let up_forged = Command::new("git").args(["--git-dir", up.to_str().unwrap(), "show-ref", "--verify", "refs/heads/forged"]).output().unwrap();
+    assert!(!up_forged.status.success(), "forged carrying commit must never reach upstream");
+
+    // 2. Force-push refspec (`+<oid>:refs/heads/...`) must be stamped rather than silently bypassed.
+    let c1_tree = bob_repo.rev_parse(&format!("{}^{{tree}}", to_hex(&c1_oid))).unwrap();
+    let plain_child = format!(
+        "tree {}\nparent {}\nauthor Bob <bob@example.com> 300 +0000\ncommitter Bob <bob@example.com> 300 +0000\n\nforce child\n",
+        to_hex(&c1_tree),
+        to_hex(&c1_oid)
+    );
+    let plain_oid = bob_repo.hash_object_write(ObjKind::Commit, plain_child.as_bytes()).unwrap();
+    let force_push = Command::new(jj_bolt_git_bin())
+        .args([
+            "--git-dir",
+            bob.join(".git").to_str().unwrap(),
+            "push",
+            "--porcelain",
+            "--no-verify",
+            "--",
+            "origin",
+            &format!("+{}:refs/heads/forced", to_hex(&plain_oid)),
+        ])
+        .env("HOME", &home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap();
+    assert!(force_push.status.success(), "force push failed: {}", String::from_utf8_lossy(&force_push.stderr));
+    let up_forced = String::from_utf8(run_git(&up, &home, &["cat-file", "-p", "refs/heads/forced"]).stdout).unwrap();
+    assert!(up_forced.contains("bolt-tree blake3 "), "force-pushed commit must carry bolt-tree:\n{up_forced}");
+    assert!(up_forced.contains("bolt-parent blake3 "), "force-pushed commit must carry bolt-parent:\n{up_forced}");
+
+    // 3. Exported GIT_OBJECT_DIRECTORY pointing elsewhere must be scrubbed by the shim on fetch.
+    let decoy = root.join("decoy-objects");
+    fs::create_dir_all(&decoy).unwrap();
+    let fetch_with_env = Command::new(jj_bolt_git_bin())
+        .args(["--git-dir", bob.join(".git").to_str().unwrap(), "fetch", "--porcelain", "origin"])
+        .env("HOME", &home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_OBJECT_DIRECTORY", &decoy)
+        .env("GIT_ALTERNATE_OBJECT_DIRECTORIES", &decoy)
+        .output()
+        .unwrap();
+    assert!(fetch_with_env.status.success(), "shim fetch must scrub poisoned GIT_OBJECT_DIRECTORY: {}", String::from_utf8_lossy(&fetch_with_env.stderr));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn tampered_fetch_and_clone_fail_closed_and_roll_back_atomically() {
     let root = temp_dir("tamper");
     let (up, c1_oid) = create_upstream_with_carrying_commit(&root);
