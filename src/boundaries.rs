@@ -5,15 +5,18 @@
 //! `[package.metadata.bolt]`, and Python `pyproject.toml` `[tool.bolt]`.
 
 use git_bolt::canonical::{B3Digest, ContextKeys};
-use git_bolt::chain::{CommitClass, DigestCache, GitlinkMap, compute_commit_digest, compute_tree_digest, parse_commit, peel_to_commit, verify_commit_chain};
-use git_bolt::git::{GitRepo, Oid};
+use git_bolt::chain::{
+    CommitClassOid, DigestCache, GitlinkOidMap, compute_commit_digest_oid, compute_tree_digest_oid, parse_commit_oid, peel_to_commit_oid,
+    verify_commit_chain_oid,
+};
+use git_bolt::git::{GitOid, GitRepo};
 use git_bolt::hex::{decode_lower_hex, to_hex};
 
 /// Verified BLAKE3 provenance tuple for a single commit (computed fail-closed
 /// through `verify_commit_chain`, never relying on unverified headers).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedProvenance {
-    pub commit_sha1: Oid,
+    pub commit_oid: GitOid,
     pub commit_b3: B3Digest,
     pub tree_b3: B3Digest,
     pub parent_b3s: Vec<B3Digest>,
@@ -22,30 +25,30 @@ pub struct VerifiedProvenance {
 
 /// Compute and verify a commit's full BLAKE3 provenance (commit, tree, and parents).
 pub fn verify_provenance(repo: &mut GitRepo, rev: &str) -> Result<VerifiedProvenance, String> {
-    let oid = repo.rev_parse(rev)?;
-    let commit_sha1 = peel_to_commit(repo, &oid).map_err(|e| e.message)?;
+    let oid = repo.rev_parse_oid(rev)?;
+    let commit_oid = peel_to_commit_oid(repo, &oid).map_err(|e| e.message)?;
     let ctx = ContextKeys::new();
 
     // Fail-closed verification of the commit and its entire reachable carrying chain.
-    let rep = verify_commit_chain(repo, &ctx, &commit_sha1, None, true, true).map_err(|e| e.message)?;
+    let rep = verify_commit_chain_oid(repo, &ctx, &commit_oid, None, true, true).map_err(|e| e.message)?;
     let commit_b3 = rep.digest.ok_or_else(|| "missing verified commit BLAKE3 digest".to_string())?;
 
-    let (_, raw) = repo.read_object(&commit_sha1).map_err(|e| e.message)?;
-    let parsed = parse_commit(raw).map_err(|e| e.message)?;
-    let empty_gitlinks = GitlinkMap::new();
+    let (_, raw) = repo.read_object_oid(&commit_oid).map_err(|e| e.message)?;
+    let parsed = parse_commit_oid(raw, repo.object_format).map_err(|e| e.message)?;
+    let empty_gitlinks = GitlinkOidMap::new();
     let gitlinks = match &parsed.class {
-        CommitClass::Carrying { gitlinks, .. } => gitlinks,
-        CommitClass::Plain | CommitClass::Stale | CommitClass::Unsupported => &empty_gitlinks,
+        CommitClassOid::Carrying { gitlinks, .. } => gitlinks,
+        CommitClassOid::Plain | CommitClassOid::Stale | CommitClassOid::Unsupported => &empty_gitlinks,
     };
     let mut cache = DigestCache::memory_only();
-    let tree_b3 = compute_tree_digest(repo, &ctx, &parsed.tree, gitlinks, &mut cache).map_err(|e| e.message)?;
+    let tree_b3 = compute_tree_digest_oid(repo, &ctx, &parsed.tree, gitlinks, &mut cache).map_err(|e| e.message)?;
     let mut parent_b3s = Vec::with_capacity(parsed.parents.len());
     for p in &parsed.parents {
-        let pd = compute_commit_digest(repo, &ctx, p, &mut cache).map_err(|e| e.message)?;
+        let pd = compute_commit_digest_oid(repo, &ctx, p, &mut cache).map_err(|e| e.message)?;
         parent_b3s.push(pd);
     }
 
-    Ok(VerifiedProvenance { commit_sha1, commit_b3, tree_b3, parent_b3s, carrying: rep.tip_carries_lines })
+    Ok(VerifiedProvenance { commit_oid, commit_b3, tree_b3, parent_b3s, carrying: rep.tip_carries_lines })
 }
 
 /// Format an invisible Markdown HTML comment for GitHub/GitLab/Forgejo PR descriptions.
@@ -267,7 +270,8 @@ pub fn format_bound_tag(tag: &str, p: &VerifiedProvenance) -> Result<String, Str
 /// Format cross-boundary release provenance snippets for OCI containers, in-toto/SLSA,
 /// Cargo `[package.metadata.bolt]`, and Python `pyproject.toml` `[tool.bolt]`.
 pub fn format_release_meta(p: &VerifiedProvenance, format: &str) -> Result<String, String> {
-    let sha1 = to_hex(&p.commit_sha1);
+    let algo = p.commit_oid.format().as_str();
+    let git_oid = p.commit_oid.to_hex();
     let c_b3 = to_hex(&p.commit_b3);
     let t_b3 = to_hex(&p.tree_b3);
 
@@ -275,22 +279,22 @@ pub fn format_release_meta(p: &VerifiedProvenance, format: &str) -> Result<Strin
         "# OCI / Docker / Podman image annotations (preserved by Docker Hub, GHCR, ECR, K8s)\n\
          --annotation dev.servil.blake3.git-commit={c_b3}\n\
          --annotation dev.servil.blake3.git-tree={t_b3}\n\
-         --annotation org.opencontainers.image.revision={sha1}\n"
+         --annotation org.opencontainers.image.revision={git_oid}\n"
     );
-    let intoto = format!("{{\n  \"digest\": {{\n    \"sha1\": \"{sha1}\",\n    \"blake3\": \"{c_b3}\"\n  }},\n  \"bolt_tree_blake3\": \"{t_b3}\"\n}}\n");
+    let intoto = format!("{{\n  \"digest\": {{\n    \"{algo}\": \"{git_oid}\",\n    \"blake3\": \"{c_b3}\"\n  }},\n  \"bolt_tree_blake3\": \"{t_b3}\"\n}}\n");
     let cargo = format!(
         "# Cargo.toml (preserved verbatim inside published .crate tarballs; zero Cargo warnings)\n\
          [package.metadata.bolt]\n\
          git-commit-blake3 = \"{c_b3}\"\n\
          git-tree-blake3 = \"{t_b3}\"\n\
-         git-commit-sha1 = \"{sha1}\"\n"
+         git-commit-{algo} = \"{git_oid}\"\n"
     );
     let pyproject = format!(
         "# pyproject.toml (PEP 518 reserved [tool.*] table; zero pip/uv warnings)\n\
          [tool.bolt]\n\
          git-commit-blake3 = \"{c_b3}\"\n\
          git-tree-blake3 = \"{t_b3}\"\n\
-         git-commit-sha1 = \"{sha1}\"\n"
+         git-commit-{algo} = \"{git_oid}\"\n"
     );
 
     match format {
@@ -308,7 +312,13 @@ mod tests {
     use super::*;
 
     fn sample_prov() -> VerifiedProvenance {
-        VerifiedProvenance { commit_sha1: [0x11; 20], commit_b3: [0x22; 32], tree_b3: [0x33; 32], parent_b3s: vec![[0x44; 32], [0x55; 32]], carrying: true }
+        VerifiedProvenance {
+            commit_oid: GitOid::Sha1([0x11; 20]),
+            commit_b3: [0x22; 32],
+            tree_b3: [0x33; 32],
+            parent_b3s: vec![[0x44; 32], [0x55; 32]],
+            carrying: true,
+        }
     }
 
     #[test]
@@ -361,5 +371,14 @@ mod tests {
             assert!(s.contains(&"22".repeat(32)));
             assert!(s.contains(&"33".repeat(32)));
         }
+        assert!(format_release_meta(&p, "cargo").unwrap().contains("git-commit-sha1"));
+
+        let mut p256 = p.clone();
+        p256.commit_oid = GitOid::Sha256([0x66; 32]);
+        let cargo256 = format_release_meta(&p256, "cargo").unwrap();
+        assert!(cargo256.contains("git-commit-sha256"));
+        assert!(cargo256.contains(&"66".repeat(32)));
+        let intoto256 = format_release_meta(&p256, "intoto").unwrap();
+        assert!(intoto256.contains("\"sha256\": \""));
     }
 }

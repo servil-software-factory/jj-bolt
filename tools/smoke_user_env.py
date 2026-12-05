@@ -16,7 +16,9 @@ end-user workflows:
      tracking ref AND Jujutsu `main@origin` bookmark both rolled back)
   5. Cross-boundary provenance: `forge-comment` + `verify-forge-comment`
      (pass & tamper rejection), `tag-name`, `patch-headers` + `verify-patch-headers`
-  6. `jj-bolt policy --missing error` and `jj-bolt disable --user` (verifies
+  6. Native SHA-256 clone/fetch/push/verify, tamper rejection, and `git-commit-sha256`
+     release metadata, using real 64-hex Git OIDs throughout
+  7. `jj-bolt policy --missing error` and `jj-bolt disable --user` (verifies
      all installed user config keys are cleanly removed)
 """
 
@@ -259,7 +261,67 @@ def run_smoke(bin_src_dir: Path) -> None:
         _run(["jj-bolt", "verify-patch-headers", "main"], cwd=ws1, env=env, stdin_bytes=bad_hdrs, expect_rc=1)
         print("[ok] 5. forge-comment, tag-name, [bolt] template badge, and patch-headers")
 
-        # 6. Policy (`--missing error` enforced on plain fetch) + clean disable restores pre-enable user config.
+        # 6. Native Git SHA-256 repository: clone, fetch, push, verify, tamper rejection,
+        #    and format-aware release metadata with real 64-hex OIDs throughout.
+        remote256 = work / "remote256.git"
+        seed256 = work / "seed256"
+        ws256 = work / "ws256"
+        _run(["git", "init", "--bare", "--object-format=sha256", "--initial-branch=main", str(remote256)], cwd=work, env=env)
+        _run(["git", "init", "--object-format=sha256", "--initial-branch=main", str(seed256)], cwd=work, env=env)
+        _run(["git", "config", "user.name", "Smoke User"], cwd=seed256, env=env)
+        _run(["git", "config", "user.email", "smoke@example.invalid"], cwd=seed256, env=env)
+        (seed256 / "seed.txt").write_text("native sha256 seed\n")
+        _run(["git", "add", "seed.txt"], cwd=seed256, env=env)
+        _run(["git", "commit", "-m", "sha256 seed commit"], cwd=seed256, env=env)
+        _run(["git", "remote", "add", "origin", str(remote256)], cwd=seed256, env=env)
+        _run(["git", "push", "origin", "main"], cwd=seed256, env=env)
+
+        _run(["jj", "git", "clone", "--object-hash", "sha256", str(remote256), str(ws256)], cwd=work, env=env)
+        (ws256 / "bob.txt").write_text("native sha256 jj commit\n")
+        _run(["jj", "commit", "-m", "sha256 jj commit"], cwd=ws256, env=env)
+        _run(["jj", "bookmark", "set", "main", "-r", "@-"], cwd=ws256, env=env)
+        _run(["jj", "git", "push", "--bookmark", "main"], cwd=ws256, env=env)
+        _run(["jj", "git", "fetch"], cwd=ws256, env=env)
+
+        raw256 = _run(["git", "--git-dir", str(remote256), "cat-file", "-p", "refs/heads/main"], cwd=work, env=env).stdout.decode()
+        tree256 = raw256.split("\n", 1)[0].removeprefix("tree ")
+        _check(len(tree256) == 64, f"expected a 64-hex SHA-256 tree OID, got {tree256!r}")
+        _check(f"bolt-tree blake3 {tree256} " in raw256, f"missing native SHA-256 bolt-tree header:\n{raw256}")
+        _check("bolt-parent blake3 " in raw256, f"missing SHA-256 bolt-parent header:\n{raw256}")
+        _check("change-id " in raw256, f"jj change-id was not preserved in SHA-256 commit:\n{raw256}")
+        b3_256 = _run(["jj-bolt", "id", "main"], cwd=ws256, env=env).stdout.decode().strip()
+        _check(HEX64_RE.match(b3_256) is not None, f"invalid SHA-256-repo BLAKE3 id: {b3_256!r}")
+        _run(["jj-bolt", "check", "main", "--expect", b3_256, "--no-shallow"], cwd=ws256, env=env)
+        _run(["jj-bolt", "fsck"], cwd=ws256, env=env)
+        meta256 = _run(["jj-bolt", "release-meta", "main", "--format", "cargo"], cwd=ws256, env=env).stdout.decode()
+        _check("git-commit-sha256" in meta256, f"missing SHA-256 release metadata:\n{meta256}")
+
+        corrupted256 = re.sub(
+            r"(bolt-tree blake3 [0-9a-f]+ )[0-9a-f]{64}",
+            lambda match: match.group(1) + ("0" * 64 if not match.group(0).endswith("0" * 64) else "f" * 64),
+            raw256,
+            count=1,
+        )
+        _check(corrupted256 != raw256, "failed to mutate SHA-256 bolt-tree line")
+        bad256 = _run(
+            ["git", "--git-dir", str(remote256), "hash-object", "-t", "commit", "-w", "--stdin"],
+            cwd=work,
+            env=env,
+            stdin_bytes=corrupted256.encode("utf-8"),
+        ).stdout.decode().strip()
+        _check(len(bad256) == 64, f"expected 64-hex tampered object id, got {bad256!r}")
+        _run(["git", "--git-dir", str(remote256), "update-ref", "refs/heads/main", bad256], cwd=work, env=env)
+        bad_clone = _run(
+            ["jj", "git", "clone", "--object-hash", "sha256", str(remote256), str(work / "ws256-tampered")],
+            cwd=work,
+            env=env,
+            expect_nonzero=True,
+        )
+        err256 = (bad_clone.stdout + bad_clone.stderr).decode("utf-8", "replace").lower()
+        _check("mismatch" in err256, f"tampered SHA-256 clone did not fail closed:\n{err256}")
+        print("[ok] 6. native SHA-256 clone/fetch/push/verify/tamper/metadata (64-hex OIDs)")
+
+        # 7. Policy (`--missing error` enforced on plain fetch) + clean disable restores pre-enable user config.
         _run(["jj-bolt", "policy", "--missing", "error"], cwd=ws2, env=env)
         pol_val = _run(
             ["git", "--git-dir", str(ws2_git), "config", "--local", "--get", "bolt.missing"],
@@ -306,9 +368,9 @@ def run_smoke(bin_src_dir: Path) -> None:
         for removed_key in ("jj-bolt-git", "aliases.bolt", "bolt_badge", "templates.log"):
             _check(removed_key not in cfg_after, f"disable --user left {removed_key!r} behind in:\n{cfg_after}")
         _check(cfg_after == cfg_before, f"disable --user did not restore pre-enable config:\nbefore:\n{cfg_before}\nafter:\n{cfg_after}")
-        print("[ok] 6. policy --missing error enforced & disable --user full config cleanup")
+        print("[ok] 7. policy --missing error enforced & disable --user full config cleanup")
 
-    print("JJ_BOLT_SMOKE_USER_ENV: ALL 6 WORKFLOWS PASS")
+    print("JJ_BOLT_SMOKE_USER_ENV: ALL 7 WORKFLOWS PASS")
 
 
 def main() -> int:
