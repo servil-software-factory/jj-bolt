@@ -564,24 +564,35 @@ fn list_unpushed_commits(real_git: &Path, git_dir: &Path, remote: &str, tip: &Gi
 
 /// Final pre-publish check for a pushed tip. Already-carrying commits that did
 /// not need rewriting must still be verified: their headers may be forged or
-/// stale even though they are syntactically parseable. Plain and unsupported
-/// (non-BLAKE3 companion algorithm) commits remain governed by `bolt.missing`.
+/// stale even though they are syntactically parseable. Any destination refname
+/// carrying a `+blake3-<64-hex>` pin is also verified fail-closed before upload.
+/// Plain and unsupported (non-BLAKE3 companion algorithm) unpinned commits
+/// remain governed by `bolt.missing`.
 fn verify_final_tip_before_push(repo: &mut GitRepo, ctx: &ContextKeys, session: &mut VerifySession, tip: &GitOid, dst_ref: &str) -> Result<(), String> {
+    let pin = extract_blake3_pin_from_refname(dst_ref)?;
     let (kind, raw) = repo.read_object_oid(tip).map_err(|e| e.message)?;
     if kind != ObjKind::Commit {
+        if pin.is_some() {
+            return Err(format!("ref {} pins a BLAKE3 commit digest but target is not a commit", sanitize_for_tty(dst_ref)));
+        }
         return Ok(());
     }
     let parsed =
         parse_commit_oid(raw, repo.object_format).map_err(|e| format!("ref {} failed pre-push BLAKE3 self-check: {}", sanitize_for_tty(dst_ref), e.message))?;
     match parsed.class {
         CommitClassOid::Carrying { .. } => {
-            verify_commit_chain_in_session_oid(repo, ctx, tip, None, false, session)
+            verify_commit_chain_in_session_oid(repo, ctx, tip, pin.as_ref(), false, session)
                 .map_err(|e| format!("ref {} failed pre-push BLAKE3 self-check: {}", sanitize_for_tty(dst_ref), e.message))?;
         }
         CommitClassOid::Stale => {
             return Err(format!("ref {} still has stale BLAKE3 headers after stamping", sanitize_for_tty(dst_ref)));
         }
-        CommitClassOid::Plain | CommitClassOid::Unsupported => {}
+        CommitClassOid::Plain | CommitClassOid::Unsupported => {
+            if let Some(expected) = pin.as_ref() {
+                verify_commit_chain_in_session_oid(repo, ctx, tip, Some(expected), false, session)
+                    .map_err(|e| format!("ref {} failed pre-push BLAKE3 pin check: {}", sanitize_for_tty(dst_ref), e.message))?;
+            }
+        }
     }
     Ok(())
 }

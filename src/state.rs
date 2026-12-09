@@ -14,11 +14,14 @@
 use git_bolt::git::{GitOid, ObjectFormat};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::path::Path;
 use std::process;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const STATE_FILE: &str = "jj-bolt-state";
 const LOCK_FILE: &str = "jj-bolt-state.lock";
+static SAVE_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// Exclusive advisory file lock over `<git-dir>/jj-bolt-state.lock` held for
 /// the duration of a load → stamp → push → save cycle so concurrent pushes
@@ -158,15 +161,34 @@ impl BoltState {
         out
     }
 
-    /// Atomically write state to `<git_dir>/jj-bolt-state` via temp file + rename.
+    /// Atomically write state to `<git_dir>/jj-bolt-state` via an exclusively
+    /// created (`O_CREAT | O_EXCL`) temp file + rename so pre-planted symlinks
+    /// can never be followed or clobbered.
     pub fn save(&self, git_dir: &Path) -> Result<(), String> {
         let dest = git_dir.join(STATE_FILE);
-        let tmp = git_dir.join(format!("{STATE_FILE}.tmp.{}", process::id()));
-        fs::write(&tmp, self.serialize()).map_err(|e| format!("write {}: {e}", tmp.display()))?;
-        fs::rename(&tmp, &dest).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            format!("rename {} -> {}: {e}", tmp.display(), dest.display())
-        })
+        let payload = self.serialize();
+        let pid = process::id();
+        for _ in 0..64 {
+            let seq = SAVE_NONCE.fetch_add(1, Ordering::Relaxed);
+            let tmp = git_dir.join(format!("{STATE_FILE}.tmp.{pid}.{seq}"));
+            match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                Ok(mut f) => {
+                    if let Err(e) = f.write_all(payload.as_bytes()).and_then(|()| f.flush()) {
+                        drop(f);
+                        let _ = fs::remove_file(&tmp);
+                        return Err(format!("write {}: {e}", tmp.display()));
+                    }
+                    drop(f);
+                    return fs::rename(&tmp, &dest).map_err(|e| {
+                        let _ = fs::remove_file(&tmp);
+                        format!("rename {} -> {}: {e}", tmp.display(), dest.display())
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("create {}: {e}", tmp.display())),
+            }
+        }
+        Err(format!("failed to create exclusive temp file for {}", dest.display()))
     }
 
     /// Translate a `--force-with-lease=<dst_ref>:<orig>` value if our last
@@ -257,6 +279,29 @@ mod tests {
         st.save(&dir).unwrap();
         assert!(BoltState::load_for_format(&dir, ObjectFormat::Sha256).is_ok());
         assert!(BoltState::load_for_format(&dir, ObjectFormat::Sha1).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn save_does_not_clobber_preplanted_tmp_symlink() {
+        use std::os::unix::fs::symlink;
+        let dir = std::env::temp_dir().join(format!("jj-bolt-symlink-save-test-{}", process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let victim = dir.join("victim.txt");
+        fs::write(&victim, "untouched").unwrap();
+        // Pre-plant both the old predictable `<pid>` temp name and slot 0 so
+        // BASE fails semantically (clobbers `victim`) while HEAD skips both.
+        symlink(&victim, dir.join(format!("{STATE_FILE}.tmp.{}", process::id()))).unwrap();
+        symlink(&victim, dir.join(format!("{STATE_FILE}.tmp.{}.0", process::id()))).unwrap();
+
+        let mut st = BoltState::default();
+        st.leases.insert(("origin".to_owned(), "refs/heads/main".to_owned()), (oid(0x11), oid(0x22)));
+        st.save(&dir).unwrap();
+
+        assert_eq!(fs::read_to_string(&victim).unwrap(), "untouched", "save must never follow pre-planted symlinks");
+        assert_eq!(BoltState::load(&dir).unwrap(), st);
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -6,7 +6,7 @@
 use crate::VERSION;
 use crate::boundaries::{
     check_forge_comment, check_patch_headers, format_bound_tag, format_forge_comment, format_patch_headers, format_release_meta, parse_forge_comment,
-    parse_patch_headers_bytes, upsert_forge_comment, verify_provenance,
+    parse_patch_headers_bytes, upsert_forge_comment, verify_provenance, verify_tree_provenance,
 };
 use crate::shim::{MissingPolicy, enforce_missing_policy, load_missing_policy, verify_single_ref};
 use git_bolt::canonical::{ContextKeys, sanitize_for_tty};
@@ -291,10 +291,27 @@ fn walk_verified_refs(
 }
 
 fn load_verified_provenance(rev: &str) -> Result<crate::boundaries::VerifiedProvenance, String> {
+    let pin = extract_pin_from_jj_rev_arg(rev)?;
     let resolved = resolve_jj_rev(rev)?;
     let git_root = find_jj_git_root()?;
     let mut repo = GitRepo::open(Some(&git_root))?;
-    verify_provenance(&mut repo, &resolved)
+    let p = verify_provenance(&mut repo, &resolved)?;
+    if let Some(expected) = pin
+        && p.commit_b3 != expected
+    {
+        return Err(format!("BLAKE3 refname pin mismatch for {}: expected {}, got {}", sanitize_for_tty(rev), to_hex(&expected), to_hex(&p.commit_b3)));
+    }
+    Ok(p)
+}
+
+fn load_verified_tree_provenance(rev: &str) -> Result<crate::boundaries::VerifiedProvenance, String> {
+    if extract_pin_from_jj_rev_arg(rev)?.is_some() {
+        return load_verified_provenance(rev);
+    }
+    let resolved = resolve_jj_rev(rev)?;
+    let git_root = find_jj_git_root()?;
+    let mut repo = GitRepo::open(Some(&git_root))?;
+    verify_tree_provenance(&mut repo, &resolved)
 }
 
 fn cmd_fsck(args: &[String]) -> Result<i32, String> {
@@ -579,7 +596,7 @@ fn cmd_verify_boundary(
     };
     let expected = parse(&input)?;
     let rev_s = rev.as_deref().unwrap_or("@");
-    let actual = load_verified_provenance(rev_s)?;
+    let actual = if tree_only { load_verified_tree_provenance(rev_s)? } else { load_verified_provenance(rev_s)? };
     check(&actual, &expected, tree_only)?;
     println!(
         "OK {} ({label} {} verified: tree={})",

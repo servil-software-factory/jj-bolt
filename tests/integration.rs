@@ -1081,3 +1081,63 @@ fn audit_m2_m3_m4_shallow_multiremote_and_signed_parent() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn audit_pin_enforcement_on_cli_and_push_and_shallow_tree_only() {
+    let root = temp_dir("jj-bolt-audit-pins");
+    let home = root.join("home");
+    let up = root.join("up.git");
+    let seed = root.join("seed");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&up).unwrap();
+    fs::create_dir_all(&seed).unwrap();
+
+    run_git(&up, &home, &["init", "--bare", "-b", "main"]);
+    run_git(&seed, &home, &["init", "-b", "main"]);
+    run_git(&seed, &home, &["config", "user.name", "Test"]);
+    run_git(&seed, &home, &["config", "user.email", "test@example.com"]);
+    fs::write(seed.join("a.txt"), "root\n").unwrap();
+    run_git(&seed, &home, &["add", "a.txt"]);
+    run_git(&seed, &home, &["commit", "-m", "root"]);
+    fs::write(seed.join("b.txt"), "tip\n").unwrap();
+    run_git(&seed, &home, &["add", "b.txt"]);
+    run_git(&seed, &home, &["commit", "-m", "tip"]);
+    run_git(&seed, &home, &["remote", "add", "origin", up.to_str().unwrap()]);
+    run_git(&seed, &home, &["push", "origin", "main"]);
+
+    run_jj(&root, &home, &["config", "set", "--user", "user.name", "Test"]);
+    run_jj(&root, &home, &["config", "set", "--user", "user.email", "test@example.com"]);
+    assert!(run_jj_bolt_raw(&root, &home, &["enable"]).status.success());
+
+    let ws = root.join("ws");
+    run_jj(&root, &home, &["git", "clone", "--colocate", up.to_str().unwrap(), ws.to_str().unwrap()]);
+    let fc_out = run_jj_bolt_raw(&ws, &home, &["forge-comment", "main@origin"]);
+    assert!(fc_out.status.success(), "forge-comment failed: {}", String::from_utf8_lossy(&fc_out.stderr));
+    let good_fc = String::from_utf8_lossy(&fc_out.stdout).trim().to_owned();
+
+    // 1. Mismatched `+blake3-...` bookmark pin must fail closed on `id`, `release-meta`, and `git push`.
+    let bad_pin_name = format!("rel+blake3-{}", "0".repeat(64));
+    run_jj(&ws, &home, &["bookmark", "create", &bad_pin_name, "-r", "main@origin"]);
+
+    let id_bad = run_jj_bolt_raw(&ws, &home, &["id", &bad_pin_name]);
+    assert!(!id_bad.status.success(), "id must reject mismatched +blake3- pin");
+    assert!(String::from_utf8_lossy(&id_bad.stderr).contains("pin mismatch"), "stderr={}", String::from_utf8_lossy(&id_bad.stderr));
+
+    let rm_bad = run_jj_bolt_raw(&ws, &home, &["release-meta", &bad_pin_name]);
+    assert!(!rm_bad.status.success(), "release-meta must reject mismatched +blake3- pin");
+
+    let push_bad = run_jj_raw(&ws, &home, &["git", "push", "-b", &bad_pin_name]);
+    assert!(!push_bad.status.success(), "push must reject mismatched +blake3- destination ref pin");
+    let up_refs = String::from_utf8_lossy(&run_git(&up, &home, &["for-each-ref"]).stdout).into_owned();
+    assert!(!up_refs.contains(&bad_pin_name), "mismatched pinned ref must not be published: {up_refs}");
+
+    // 2. `--tree-only` forge-comment verification must succeed on a `--depth 1` shallow clone
+    //    whose plain parent commit is absent locally.
+    let sh = root.join("shallow");
+    let file_up = format!("file://{}", up.display());
+    run_jj(&root, &home, &["git", "clone", "--colocate", "--depth", "1", &file_up, sh.to_str().unwrap()]);
+    let v_tree = run_jj_bolt_raw(&sh, &home, &["verify-forge-comment", "main@origin", "--tree-only", "--text", &good_fc]);
+    assert!(v_tree.status.success(), "--tree-only must verify tree digest on shallow clone: stderr={}", String::from_utf8_lossy(&v_tree.stderr));
+
+    let _ = fs::remove_dir_all(&root);
+}

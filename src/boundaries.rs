@@ -22,6 +22,33 @@ pub struct VerifiedProvenance {
     pub parent_b3s: Vec<B3Digest>,
 }
 
+/// Compute and verify a commit's tree-only BLAKE3 provenance without requiring
+/// parent commits to be present locally (for `--tree-only` checks over shallow
+/// clones or server-side squash merges). Still fails closed on `Stale` or
+/// forged `bolt-tree` headers on the commit itself.
+pub fn verify_tree_provenance(repo: &mut GitRepo, rev: &str) -> Result<VerifiedProvenance, String> {
+    let oid = repo.rev_parse_oid(rev)?;
+    let commit_oid = peel_to_commit_oid(repo, &oid).map_err(|e| e.message)?;
+    let ctx = ContextKeys::new();
+
+    let (_, raw) = repo.read_object_oid(&commit_oid).map_err(|e| e.message)?;
+    let parsed = parse_commit_oid(raw, repo.object_format).map_err(|e| e.message)?;
+    let empty_gitlinks = GitlinkOidMap::new();
+    let (claimed_tree, gitlinks) = match &parsed.class {
+        CommitClassOid::Carrying { expected_tree, gitlinks, .. } => (Some(*expected_tree), gitlinks),
+        CommitClassOid::Stale => return Err("commit carries stale BLAKE3 headers".into()),
+        CommitClassOid::Plain | CommitClassOid::Unsupported => (None, &empty_gitlinks),
+    };
+    let mut cache = DigestCache::memory_only();
+    let tree_b3 = compute_tree_digest_oid(repo, &ctx, &parsed.tree, gitlinks, &mut cache).map_err(|e| e.message)?;
+    if let Some(claimed) = claimed_tree
+        && claimed != tree_b3
+    {
+        return Err(format!("bolt-tree header mismatch: header claims {}, computed {}", to_hex(&claimed), to_hex(&tree_b3)));
+    }
+    Ok(VerifiedProvenance { commit_oid, commit_b3: [0u8; 32], tree_b3, parent_b3s: Vec::new() })
+}
+
 /// Compute and verify a commit's full BLAKE3 provenance (commit, tree, and parents).
 pub fn verify_provenance(repo: &mut GitRepo, rev: &str) -> Result<VerifiedProvenance, String> {
     let oid = repo.rev_parse_oid(rev)?;
