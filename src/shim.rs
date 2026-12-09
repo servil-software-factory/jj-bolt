@@ -19,87 +19,26 @@
 //!   updates and deletion-only pushes, and rewrites porcelain output cleanly.
 
 use crate::state::{BoltState, BoltStateLock};
-use git_bolt::canonical::{B3Digest, ContextKeys, has_gpgsig_header, sanitize_for_tty, split_header_body};
+use git_bolt::canonical::{ContextKeys, has_gpgsig_header, sanitize_for_tty, split_header_body};
 use git_bolt::chain::{
-    ChainErrorKind, CommitClassOid, VerifySession, add_blake3_headers_to_commit_oid, parse_commit_oid, peel_to_commit_oid, verify_commit_chain_in_session_oid,
+    ChainErrorKind, CommitClassOid, VerifySession, add_blake3_headers_to_commit_oid_typed, parse_commit_oid, verify_commit_chain_in_session_oid,
 };
-use git_bolt::git::{GitOid, GitRepo, ObjKind, ObjectFormat};
+use git_bolt::git::{GitOid, GitRepo, ObjKind, ObjectFormat, resolve_real_git_with, scrubbed_git_cmd};
 use git_bolt::hex::extract_blake3_pin_from_refname;
+pub use git_bolt::hooks::{MissingPolicy, load_missing_policy};
+pub(crate) use git_bolt::hooks::{enforce_missing_policy, verify_single_ref};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::ffi::{OsStr, OsString};
-use std::fs;
 use std::io::{self, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// Missing-header enforcement mode from Git's `bolt.missing` config key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MissingPolicy {
-    Ignore,
-    Warn,
-    Error,
-}
-
-impl MissingPolicy {
-    pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw {
-            "ignore" => Ok(Self::Ignore),
-            "warn" => Ok(Self::Warn),
-            "error" => Ok(Self::Error),
-            other => Err(format!("invalid bolt.missing value {other:?}; expected ignore, warn, or error")),
-        }
-    }
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Ignore => "ignore",
-            Self::Warn => "warn",
-            Self::Error => "error",
-        }
-    }
-}
-
-/// Read and strictly validate `bolt.missing` (`ignore` | `warn` | `error`, default `ignore`).
-pub fn load_missing_policy(repo: &GitRepo) -> Result<MissingPolicy, String> {
-    let raw = repo.config_get_checked("bolt.missing")?.unwrap_or_else(|| "ignore".into());
-    MissingPolicy::parse(&raw)
-}
-
-/// Enforce `bolt.missing` for an unpinned ref whose tip carries no BLAKE3 headers.
-/// Returns `Ok(Some(warning))` under `Warn`, `Ok(None)` under `Ignore`, or `Err` under `Error`.
-pub(crate) fn enforce_missing_policy(policy: MissingPolicy, refname: &str) -> Result<Option<String>, String> {
-    match policy {
-        MissingPolicy::Ignore => Ok(None),
-        MissingPolicy::Warn => Ok(Some(format!("ref {} has no BLAKE3 bolt headers", sanitize_for_tty(refname)))),
-        MissingPolicy::Error => Err(format!("ref {} has no BLAKE3 bolt headers (bolt.missing=error)", sanitize_for_tty(refname))),
-    }
-}
-
 /// Resolve the underlying real `git` executable without recursing into `jj-bolt-git`.
 pub fn resolve_real_git() -> Result<PathBuf, String> {
-    if let Ok(explicit) = env::var("JJ_BOLT_REAL_GIT")
-        && !explicit.is_empty()
-    {
-        return Ok(PathBuf::from(explicit));
-    }
-    let self_canon = env::current_exe().ok().and_then(|p| p.canonicalize().ok());
-    if let Some(paths) = env::var_os("PATH") {
-        for dir in env::split_paths(&paths) {
-            let cand = dir.join("git");
-            if !cand.is_file() {
-                continue;
-            }
-            if let (Some(sc), Ok(cc)) = (&self_canon, cand.canonicalize())
-                && &cc == sc
-            {
-                continue;
-            }
-            return Ok(cand);
-        }
-    }
-    Err("jj-bolt-git: could not find real `git` on PATH (set JJ_BOLT_REAL_GIT to override)".into())
+    let self_exe = env::current_exe().ok();
+    resolve_real_git_with("JJ_BOLT_REAL_GIT", self_exe.as_deref())
 }
 
 /// Parsed global Git flags and subcommand position.
@@ -339,23 +278,11 @@ fn resolve_target_dir(inv: &GitInvocation) -> Option<PathBuf> {
     inv.chdir.clone()
 }
 
-/// Construct a Git subprocess with repository/object-store environment
-/// overrides removed. Intended repository selection is re-added explicitly
-/// by the caller (`git_cmd_for_inv`, `resolve_git_dir_abs`, rollback, etc.).
-fn scrubbed_git_cmd(real_git: &Path) -> Command {
-    let mut cmd = Command::new(real_git);
-    for var in ["GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_INDEX_FILE"] {
-        cmd.env_remove(var);
-    }
-    cmd.arg("--no-replace-objects").env("GIT_NO_REPLACE_OBJECTS", "1").env("GIT_NO_LAZY_FETCH", "1");
-    cmd
-}
-
 /// Build a `git` command targeting the same repository as `inv`, using `--git-dir`
 /// whenever `--git-dir` (or `GIT_DIR`) was supplied so `safe.bareRepository=explicit`
 /// never fails repository discovery on non-colocated `jj` stores (H1).
 fn git_cmd_for_inv(real_git: &Path, inv: &GitInvocation) -> Command {
-    let mut cmd = scrubbed_git_cmd(real_git);
+    let mut cmd = scrubbed_git_cmd(real_git, None);
     if let Some(resolved) = inv.joined_git_dir() {
         cmd.arg("--git-dir").arg(resolved);
     } else {
@@ -463,31 +390,6 @@ fn is_mutated_fetch_line(u: &FetchPorcelainUpdate) -> bool {
     matches!(u.flag, b' ' | b'+' | b'*' | b't' | b'-') && (u.old_oid != u.new_oid)
 }
 
-/// Peel `oid` to a commit and verify its BLAKE3 chain against `pin` in `session`.
-/// Returns `Ok(None)` for an unpinned non-commit target, or `Ok(Some(tip_carries_lines))`.
-pub(crate) fn verify_ref_tip(
-    repo: &mut GitRepo,
-    ctx: &ContextKeys,
-    session: &mut VerifySession,
-    refname: &str,
-    oid: &GitOid,
-    pin: Option<&B3Digest>,
-) -> Result<Option<bool>, String> {
-    let commit_oid = match peel_to_commit_oid(repo, oid) {
-        Ok(c) => c,
-        Err(e) if e.kind == ChainErrorKind::NotACommit => {
-            if pin.is_some() {
-                return Err(format!("ref {} pins a BLAKE3 commit digest but target is not a commit", sanitize_for_tty(refname)));
-            }
-            return Ok(None);
-        }
-        Err(e) => return Err(format!("ref {}: {}", sanitize_for_tty(refname), e.message)),
-    };
-    let rep = verify_commit_chain_in_session_oid(repo, ctx, &commit_oid, pin, false, session)
-        .map_err(|e| format!("ref {}: {}", sanitize_for_tty(refname), e.message))?;
-    Ok(Some(rep.tip_carries_lines))
-}
-
 fn verify_fetched_ref(
     repo: &mut GitRepo,
     ctx: &ContextKeys,
@@ -498,7 +400,7 @@ fn verify_fetched_ref(
 ) -> Result<(), String> {
     let dst_ref = u.dst_ref_str()?;
     let pin = extract_blake3_pin_from_refname(dst_ref)?;
-    let Some(carries) = verify_ref_tip(repo, ctx, session, dst_ref, &u.new_oid, pin.as_ref())? else {
+    let Some(carries) = verify_single_ref(repo, ctx, dst_ref, &u.new_oid, MissingPolicy::Ignore, false, session)? else {
         return Ok(());
     };
     if !carries
@@ -516,8 +418,7 @@ fn verify_fetched_ref(
 fn rollback_fetched_refs(real_git: &Path, git_dir: &Path, mutated: &[&FetchPorcelainUpdate]) {
     for u in mutated {
         let dst_os = OsStr::from_bytes(&u.dst_ref);
-        let mut cmd = scrubbed_git_cmd(real_git);
-        cmd.arg("--git-dir").arg(git_dir);
+        let mut cmd = scrubbed_git_cmd(real_git, Some(git_dir));
         if u.old_oid.is_zero() {
             // Newly created ref: delete it if still pointing at `new_oid`.
             cmd.arg("update-ref").arg("-d").arg(dst_os).arg(u.new_oid.to_hex());
@@ -629,8 +530,8 @@ fn extract_push_remote(push_args: &[OsString]) -> Option<String> {
 /// base commits (M3: scoped per remote so plain history on `remote` is never
 /// replaced by another remote's stamped twin; M6: never excludes local tags).
 fn list_unpushed_commits(real_git: &Path, git_dir: &Path, remote: &str, tip: &GitOid, extra_excludes: &[GitOid]) -> Result<Vec<GitOid>, String> {
-    let mut cmd = scrubbed_git_cmd(real_git);
-    cmd.arg("--git-dir").arg(git_dir).args([
+    let mut cmd = scrubbed_git_cmd(real_git, Some(git_dir));
+    cmd.args([
         "rev-list",
         "--reverse",
         "--topo-order",
@@ -659,63 +560,6 @@ fn list_unpushed_commits(real_git: &Path, git_dir: &Path, remote: &str, tip: &Gi
         commits.push(GitOid::from_hex(s, tip.format())?);
     }
     Ok(commits)
-}
-
-/// Load `.git/shallow` graft OIDs using `repo.object_format` (both SHA-1 and SHA-256).
-fn load_shallow_oids(repo: &GitRepo) -> Result<HashSet<GitOid>, String> {
-    let path = repo.common_dir.join("shallow");
-    let raw = match fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(HashSet::new()),
-        Err(e) => return Err(format!("read {}: {e}", path.display())),
-    };
-    let mut out = HashSet::new();
-    for line in raw.lines() {
-        let s = line.trim();
-        if !s.is_empty() {
-            out.insert(GitOid::from_hex(s, repo.object_format).map_err(|e| format!("malformed entry in {}: {e}", path.display()))?);
-        }
-    }
-    Ok(out)
-}
-
-/// Return `true` iff `start_oid` or any reachable plain (non-bolt-carrying)
-/// ancestor sits at a `.git/shallow` boundary whose parent object is missing
-/// from this shallow clone (M2). Canonical BLAKE3 commit digests cannot be
-/// computed past a truncated plain ancestor without fabricating incompatible
-/// digests.
-fn has_plain_shallow_boundary(repo: &mut GitRepo, shallow: &HashSet<GitOid>, start_oid: &GitOid) -> Result<bool, String> {
-    if shallow.is_empty() {
-        return Ok(false);
-    }
-    let mut stack = vec![*start_oid];
-    let mut seen = HashSet::new();
-    while let Some(oid) = stack.pop() {
-        if !seen.insert(oid) {
-            continue;
-        }
-        let (kind, raw) = repo.read_object_oid(&oid).map_err(|e| e.message)?;
-        if kind != ObjKind::Commit {
-            continue;
-        }
-        let parsed = parse_commit_oid(raw, repo.object_format).map_err(|e| e.message)?;
-        // Carrying commits already embed their canonical `bolt-tree` + `bolt-parent`
-        // digests, so `compute_commit_digest_oid` stops here without reading parents.
-        if matches!(parsed.class, CommitClassOid::Carrying { .. }) {
-            continue;
-        }
-        if shallow.contains(&oid) {
-            for p in &parsed.parents {
-                if repo.object_info_oid(p).is_err() {
-                    return Ok(true);
-                }
-            }
-        }
-        for p in parsed.parents {
-            stack.push(p);
-        }
-    }
-    Ok(false)
 }
 
 /// Final pre-publish check for a pushed tip. Already-carrying commits that did
@@ -852,7 +696,6 @@ fn handle_push(real_git: &Path, args: &[OsString], inv: &GitInvocation, sub_idx:
     let mut remote_commits: BTreeMap<GitOid, GitOid> =
         state.commits_for_remote(&remote).into_iter().filter(|(orig, _)| !frozen_by_signature.contains(orig)).collect();
 
-    let shallow_oids = load_shallow_oids(&repo)?;
     let mut push_verify_session = VerifySession::new(true);
     let mut pushed_refs: HashMap<String, (GitOid, GitOid)> = HashMap::new();
     let mut warned_shallow = false;
@@ -886,25 +729,28 @@ fn handle_push(real_git: &Path, args: &[OsString], inv: &GitInvocation, sub_idx:
                 continue;
             }
             let target_oid = if let Some(rep_bytes) = reparented { repo.hash_object_write_oid(ObjKind::Commit, &rep_bytes)? } else { orig_oid };
-            // M2: Check for a `.git/shallow` truncation over plain (pre-bolt) history
-            // before calling `add_blake3_headers_to_commit_oid`.
-            if has_plain_shallow_boundary(&mut repo, &shallow_oids, &target_oid)? {
-                let msg = format!(
-                    "cannot compute canonical BLAKE3 parent commitment for ref {} past .git/shallow boundary on plain (pre-bolt) history (run `git fetch --unshallow` or wait until upstream carries bolt-* headers)",
-                    sanitize_for_tty(&spec.dst_ref)
-                );
-                match missing_policy {
-                    MissingPolicy::Error => return Err(format!("{msg} (bolt.missing=error)")),
-                    MissingPolicy::Ignore | MissingPolicy::Warn => {
-                        if !warned_shallow {
-                            eprintln!("jj-bolt: warning: {msg}; pushing unstamped");
-                            warned_shallow = true;
+            // M2: Handle `.git/shallow` truncation over plain (pre-bolt) history directly
+            // via structured `ChainErrorKind::ShallowBoundary` from `git-bolt`.
+            let stamped_oid = match add_blake3_headers_to_commit_oid_typed(&mut repo, &target_oid) {
+                Ok(oid) => oid,
+                Err(e) if e.kind == ChainErrorKind::ShallowBoundary => {
+                    let msg = format!(
+                        "cannot compute canonical BLAKE3 parent commitment for ref {} past .git/shallow boundary on plain (pre-bolt) history (run `git fetch --unshallow` or wait until upstream carries bolt-* headers)",
+                        sanitize_for_tty(&spec.dst_ref)
+                    );
+                    match missing_policy {
+                        MissingPolicy::Error => return Err(format!("{msg} (bolt.missing=error)")),
+                        MissingPolicy::Ignore | MissingPolicy::Warn => {
+                            if !warned_shallow {
+                                eprintln!("jj-bolt: warning: {msg}; pushing unstamped");
+                                warned_shallow = true;
+                            }
+                            continue;
                         }
-                        continue;
                     }
                 }
-            }
-            let stamped_oid = add_blake3_headers_to_commit_oid(&mut repo, &target_oid)?;
+                Err(e) => return Err(e.message),
+            };
             if stamped_oid != orig_oid {
                 remote_commits.insert(orig_oid, stamped_oid);
                 state.commits.insert((remote.clone(), orig_oid), stamped_oid);

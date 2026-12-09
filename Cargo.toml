@@ -3,7 +3,7 @@ name = "jj-bolt"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
-description = "jj-bolt: transparent, zero-friction BLAKE3 integrity for Jujutsu (jj), wire-compatible with git-bolt (pre-1.0 experimental)"
+description = "jj-bolt: transparent, zero-friction BLAKE3 integrity for Jujutsu (jj), wire-compatible with git-bolt (Pre-1.0 Candidate)"
 repository = "https://github.com/servil-software-factory/jj-bolt"
 license = "MIT OR Apache-2.0 OR TGPPL-1.0" # OR BOSL-1.0, see LICENSE-BOSL.txt
 readme = "README.md"
@@ -21,7 +21,7 @@ name = "jj-bolt-git"
 path = "src/bin/jj-bolt-git.rs"
 
 [dependencies]
-git-bolt = "1.2.1"
+git-bolt = { git = "https://github.com/servil-software-factory/git-bolt.git", rev = "c40379fa796334510aa040ccb5d58414e61a75a8" }
 
 [profile.test]
 opt-level = 3
@@ -30,6 +30,10 @@ incremental = false
 debug = false
 debug-assertions = true
 overflow-checks = true
+
+[profile.mutants]
+inherits = "release"
+incremental = true
 
 [lints.rust]
 unsafe_code = "forbid"

@@ -22,11 +22,23 @@ criteria = "agent-safe-to-deploy"
 version = "0.12.0+45a23f074c045ba970b00cd1a96d568fee8f7138"
 notes = "Line-by-line / byte-for-byte verification of all 70 source, assembly, and test files plus Cargo.toml.orig and CHANGELOG.md against servil-software-factory/BLAKE3@45a23f074c045ba970b00cd1a96d568fee8f7138 (also audited in servil-software-factory/git-bolt and git-bolt-app)."
 
+[[audits.blake3-servil-core]]
+who = "John Servil <johnservil@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+version = "0.14.0+e639307ba389f1531b964764405094269eee6373"
+notes = "First-party Servil Software Factory release v0.14.0+blake3-9cc96b60fb87d75ad7773a848680f1e1b60ecca152222879ff8a91cdc77b60a7 (commit 820e7fddc709; byte-reproducible .crate SHA-256 0504c8f18e7c9afe86c77986087e3c953fdfc3a5aee76abd0208edf6ab3f863b, BLAKE3 a0eaa46ddc774db31cc81c6c1ffc8541bfee01d5444b753bc126733ab8dfbd21): two-family cumulative RC delta audited (gpt-6.2-astra + claude-opus-5.5), Z3-proved assembly kernels, 0 undocumented unsafe, 8/8 landing gates green."
+
 [[audits.blake3-servil-version]]
 who = "Devon Jonte <devonjonte@users.noreply.github.com>"
 criteria = "agent-safe-to-deploy"
 version = "0.12.0+45a23f074c045ba970b00cd1a96d568fee8f7138"
 notes = "Line-by-line audit of zero-unsafe build/version metadata crate matching servil-software-factory/BLAKE3@45a23f074c045ba970b00cd1a96d568fee8f7138 (also audited in servil-software-factory/git-bolt and git-bolt-app)."
+
+[[audits.blake3-servil-version]]
+who = "John Servil <johnservil@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+version = "0.14.0+e639307ba389f1531b964764405094269eee6373"
+notes = "First-party Servil Software Factory zero-unsafe no_std version-metadata crate for v0.14.0 (byte-reproducible .crate SHA-256 72286b40038707c0d3440858172171bfca38efc9b2432d10fa40133f2174774d, BLAKE3 df6daea2facb69b2a3cdace0b0b926b594acf302d8b024b05e22daf9a97b3bcb)."
 
 [[audits.git-bolt]]
 who = "John Servil <johnservil@users.noreply.github.com>"
@@ -39,6 +51,12 @@ who = "John Servil <johnservil@users.noreply.github.com>"
 criteria = "agent-safe-to-deploy"
 version = "1.1.0+532ec3944b8898349c7679cbe1d1f46b32d3e4a0"
 notes = "Byte-for-byte reproducible .crate (SHA-256 af737022a95d509b7ffd625c5a7fabb8a2ff1db275b3ca498c254302574c9bcf) built from servil-software-factory/git-bolt@b816fe0f2187e9682f1de9ce91980fcb380531f4 (tag v1.1.0+blake3-ff9983d541e0de840342b393d04f8507ef1ee4cff8b312f342e2fc56a2795596): zero unsafe, 63/63 nextest, 15/15 planted-fault controls, 2-family RC delta audit."
+
+[[audits.git-bolt]]
+who = "John Servil <johnservil@users.noreply.github.com>"
+criteria = "agent-safe-to-deploy"
+version = "1.2.1+dev@git:c40379fa796334510aa040ccb5d58414e61a75a8"
+notes = "First-party Servil Software Factory commit c40379fa (git-bolt#86, main): additive 1.x seams for jj-bolt deduplication (MissingPolicy, verify_single_ref, scrubbed_git_cmd, resolve_real_git_with, read_bounded_stdin, add_blake3_headers_to_commit_oid_typed), 0 unsafe, 70/70 tests, 11/11 smoke, 16/16 controls, 10/10 Lean proofs, cargo-causal PASS."
 
 [[audits.git-bolt]]
 who = "John Servil <johnserviltech@proton.me>"

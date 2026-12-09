@@ -32,8 +32,8 @@ FAULTS = [
     (
         "skip_push_stamping",
         "src/shim.rs",
-        "            let stamped_oid = add_blake3_headers_to_commit_oid(&mut repo, &target_oid)?;",
-        "            let stamped_oid = target_oid;",
+        "            let stamped_oid = match add_blake3_headers_to_commit_oid_typed(&mut repo, &target_oid) {",
+        "            let stamped_oid = match Ok::<_, git_bolt::chain::ChainError>(target_oid) {",
     ),
     (
         "skip_id_verification",
@@ -50,8 +50,8 @@ FAULTS = [
     (
         "skip_fetch_missing_error",
         "src/shim.rs",
-        "        MissingPolicy::Error => Err(format!(\"ref {} has no BLAKE3 bolt headers (bolt.missing=error)\", sanitize_for_tty(refname))),",
-        "        MissingPolicy::Error => Ok(None),",
+        "        && let Some(warning) = enforce_missing_policy(*missing_policy, dst_ref)?",
+        "        && let Some(warning) = Ok::<Option<String>, String>(None)?",
     ),
     (
         "skip_signed_ancestor_freeze",

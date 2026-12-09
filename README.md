@@ -2,7 +2,7 @@
 
 **Transparent, zero-friction 256-bit BLAKE3 integrity for [Jujutsu (`jj`)](https://github.com/jj-vcs/jj) — 100% wire-compatible with [`git-bolt`](https://github.com/servil-software-factory/git-bolt), with zero Git upgrade required.**
 
-> **Status: pre-1.0 experimental, unsupported.** Written by AI agents under human direction at the [Servil Software Factory](https://github.com/servil-software-factory), with no independent human security audit yet. Header formats follow `git-bolt`'s frozen `git-bolt-blake3-v1` profile (`SPEC.md`).
+> **Status: Pre-1.0 Candidate (Path to Official).** Active [Servil Software Factory](https://github.com/servil-software-factory) pre-1.0 candidate written by AI agents under human direction, with no independent human security audit yet. Header formats follow Official `git-bolt`'s frozen `git-bolt-blake3-v1` profile (`SPEC.md`).
 
 ## Why `jj-bolt`?
 

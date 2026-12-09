@@ -148,19 +148,38 @@ fn check_expected(
     Ok(())
 }
 
+#[derive(Default)]
+struct ProvenanceBuilder {
+    commit_b3: Option<B3Digest>,
+    tree_b3: Option<B3Digest>,
+}
+
+impl ProvenanceBuilder {
+    fn set_commit(&mut self, val: B3Digest, dup_err: &str) -> Result<(), String> {
+        set_once(&mut self.commit_b3, val, dup_err)
+    }
+
+    fn set_tree(&mut self, val: B3Digest, dup_err: &str) -> Result<(), String> {
+        set_once(&mut self.tree_b3, val, dup_err)
+    }
+
+    fn finish(self, parent_b3s: Vec<B3Digest>, missing_commit: &str, missing_tree: &str) -> Result<ExpectedProvenance, String> {
+        Ok(ExpectedProvenance { commit_b3: self.commit_b3.ok_or(missing_commit)?, tree_b3: self.tree_b3.ok_or(missing_tree)?, parent_b3s })
+    }
+}
+
 /// Extract and strictly validate the `<!-- bolt:v1 ... -->` comment from Markdown text.
 /// Fails closed if absent, malformed, or if multiple conflicting comments exist.
 pub fn parse_forge_comment(markdown: &str) -> Result<ForgeComment, String> {
     let mut found: Option<ForgeComment> = None;
     for (_, _, body) in scan_bolt_comments(markdown, "scanning for bolt:v1 metadata")? {
-        let mut commit_b3: Option<B3Digest> = None;
-        let mut tree_b3: Option<B3Digest> = None;
+        let mut builder = ProvenanceBuilder::default();
         let mut parent_b3s: Option<Vec<B3Digest>> = None;
         for tok in body.split_whitespace() {
             let (k, v) = tok.split_once('=').ok_or_else(|| format!("malformed bolt:v1 token {tok:?}"))?;
             match k {
-                "commit" => set_once(&mut commit_b3, decode_lower_hex::<32>(v)?, "duplicate commit= field in bolt:v1 comment")?,
-                "tree" => set_once(&mut tree_b3, decode_lower_hex::<32>(v)?, "duplicate tree= field in bolt:v1 comment")?,
+                "commit" => builder.set_commit(decode_lower_hex::<32>(v)?, "duplicate commit= field in bolt:v1 comment")?,
+                "tree" => builder.set_tree(decode_lower_hex::<32>(v)?, "duplicate tree= field in bolt:v1 comment")?,
                 "parents" => {
                     let ps = if v == "none" { Vec::new() } else { v.split(',').map(decode_lower_hex::<32>).collect::<Result<Vec<_>, _>>()? };
                     set_once(&mut parent_b3s, ps, "duplicate parents= field in bolt:v1 comment")?;
@@ -168,11 +187,11 @@ pub fn parse_forge_comment(markdown: &str) -> Result<ForgeComment, String> {
                 other => return Err(format!("unknown bolt:v1 field {other:?}")),
             }
         }
-        let parsed = ExpectedProvenance {
-            commit_b3: commit_b3.ok_or("missing commit= field in bolt:v1 comment")?,
-            tree_b3: tree_b3.ok_or("missing tree= field in bolt:v1 comment")?,
-            parent_b3s: parent_b3s.ok_or("missing parents= field in bolt:v1 comment")?,
-        };
+        let parsed = builder.finish(
+            parent_b3s.ok_or("missing parents= field in bolt:v1 comment")?,
+            "missing commit= field in bolt:v1 comment",
+            "missing tree= field in bolt:v1 comment",
+        )?;
         if let Some(prev) = &found {
             if prev != &parsed {
                 return Err("conflicting bolt:v1 comments found in document".into());
@@ -238,8 +257,7 @@ fn trim_header_ws(mut s: &[u8]) -> &[u8] {
 /// parsing, as required for mail transport interoperability.
 pub fn parse_patch_headers_bytes(mbox: &[u8]) -> Result<PatchHeaders, String> {
     let mut version_seen = false;
-    let mut commit_b3: Option<B3Digest> = None;
-    let mut tree_b3: Option<B3Digest> = None;
+    let mut builder = ProvenanceBuilder::default();
     let mut parent_b3s: Vec<B3Digest> = Vec::new();
 
     let mut logical_lines: Vec<Vec<u8>> = Vec::new();
@@ -276,10 +294,10 @@ pub fn parse_patch_headers_bytes(mbox: &[u8]) -> Result<PatchHeaders, String> {
             version_seen = true;
         } else if name.eq_ignore_ascii_case(b"X-Bolt-Commit") {
             let hex = v.strip_prefix("blake3 ").ok_or("X-Bolt-Commit must start with `blake3 `")?;
-            set_once(&mut commit_b3, decode_lower_hex::<32>(hex)?, "duplicate X-Bolt-Commit header")?;
+            builder.set_commit(decode_lower_hex::<32>(hex)?, "duplicate X-Bolt-Commit header")?;
         } else if name.eq_ignore_ascii_case(b"X-Bolt-Tree") {
             let hex = v.strip_prefix("blake3 ").ok_or("X-Bolt-Tree must start with `blake3 `")?;
-            set_once(&mut tree_b3, decode_lower_hex::<32>(hex)?, "duplicate X-Bolt-Tree header")?;
+            builder.set_tree(decode_lower_hex::<32>(hex)?, "duplicate X-Bolt-Tree header")?;
         } else if name.eq_ignore_ascii_case(b"X-Bolt-Parent") {
             let hex = v.strip_prefix("blake3 ").ok_or("X-Bolt-Parent must start with `blake3 `")?;
             parent_b3s.push(decode_lower_hex::<32>(hex)?);
@@ -289,7 +307,7 @@ pub fn parse_patch_headers_bytes(mbox: &[u8]) -> Result<PatchHeaders, String> {
     if !version_seen {
         return Err("missing X-Bolt-Version: 1 header".into());
     }
-    Ok(ExpectedProvenance { commit_b3: commit_b3.ok_or("missing X-Bolt-Commit header")?, tree_b3: tree_b3.ok_or("missing X-Bolt-Tree header")?, parent_b3s })
+    builder.finish(parent_b3s, "missing X-Bolt-Commit header", "missing X-Bolt-Tree header")
 }
 
 /// Parse RFC 5322 `X-Bolt-*` headers from a UTF-8 message.

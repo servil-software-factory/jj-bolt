@@ -8,14 +8,13 @@ use crate::boundaries::{
     check_forge_comment, check_patch_headers, format_bound_tag, format_forge_comment, format_patch_headers, format_release_meta, parse_forge_comment,
     parse_patch_headers_bytes, upsert_forge_comment, verify_provenance,
 };
-use crate::shim::{MissingPolicy, enforce_missing_policy, load_missing_policy, verify_ref_tip};
+use crate::shim::{MissingPolicy, enforce_missing_policy, load_missing_policy, verify_single_ref};
 use git_bolt::canonical::{ContextKeys, sanitize_for_tty};
-use git_bolt::chain::{ChainErrorKind, VerifySession, verify_commit_chain_in_session_oid};
+use git_bolt::chain::{ChainErrorKind, VerifySession, peel_to_commit_oid, verify_commit_chain_in_session_oid};
 use git_bolt::git::{GitOid, GitRepo};
 use git_bolt::hex::{agree, decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
-use git_bolt::hooks::{format_verify_report_oid_human, inspect_revision_oid, set_missing_policy};
+use git_bolt::hooks::{format_verify_report_oid_human, inspect_revision_oid, read_bounded_stdin, set_missing_policy};
 use std::env;
-use std::io::{self, Read};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -272,9 +271,20 @@ fn walk_verified_refs(
         if skip_jj_keep && refname.starts_with("refs/jj/keep/") {
             continue;
         }
-        let pin = if enforce_pins { extract_blake3_pin_from_refname(refname)? } else { None };
-        if let Some(carries) = verify_ref_tip(repo, &ctx, &mut session, refname, oid, pin.as_ref())? {
-            visit(refname, carries, pin.is_some())?;
+        if enforce_pins {
+            let pin = extract_blake3_pin_from_refname(refname)?;
+            if let Some(carries) = verify_single_ref(repo, &ctx, refname, oid, MissingPolicy::Ignore, false, &mut session)? {
+                visit(refname, carries, pin.is_some())?;
+            }
+        } else {
+            let commit_oid = match peel_to_commit_oid(repo, oid) {
+                Ok(c) => c,
+                Err(e) if e.kind == ChainErrorKind::NotACommit => continue,
+                Err(e) => return Err(format!("ref {}: {}", sanitize_for_tty(refname), e.message)),
+            };
+            let rep = verify_commit_chain_in_session_oid(repo, &ctx, &commit_oid, None, false, &mut session)
+                .map_err(|e| format!("ref {}: {}", sanitize_for_tty(refname), e.message))?;
+            visit(refname, rep.tip_carries_lines, false)?;
         }
     }
     Ok(())
@@ -504,17 +514,8 @@ fn cmd_policy(args: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
-fn read_stdin_bounded_bytes(max_bytes: usize) -> Result<Vec<u8>, String> {
-    let mut buf = Vec::new();
-    io::stdin().take((max_bytes as u64).saturating_add(1)).read_to_end(&mut buf).map_err(|e| format!("read stdin: {e}"))?;
-    if buf.len() > max_bytes {
-        return Err(format!("stdin exceeds {max_bytes} byte limit"));
-    }
-    Ok(buf)
-}
-
 fn read_stdin_bounded(max_bytes: usize) -> Result<String, String> {
-    String::from_utf8(read_stdin_bounded_bytes(max_bytes)?).map_err(|_| "stdin is not valid UTF-8".to_string())
+    String::from_utf8(read_bounded_stdin(max_bytes)?).map_err(|_| "stdin is not valid UTF-8".to_string())
 }
 
 fn cmd_forge_comment(args: &[String]) -> Result<i32, String> {
@@ -574,7 +575,7 @@ fn cmd_verify_boundary(
     }
     let input = match text {
         Some(t) => t.into_bytes(),
-        None => read_stdin_bounded_bytes(4 * 1024 * 1024)?,
+        None => read_bounded_stdin(4 * 1024 * 1024)?,
     };
     let expected = parse(&input)?;
     let rev_s = rev.as_deref().unwrap_or("@");

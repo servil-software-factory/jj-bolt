@@ -4,24 +4,23 @@ version = 4
 
 [[package]]
 name = "blake3-servil-core"
-version = "0.12.0+45a23f074c045ba970b00cd1a96d568fee8f7138"
+version = "0.14.0+e639307ba389f1531b964764405094269eee6373"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9907e8df108e44ac0d6ea7ec9a8c487a1f6d136c72d49bfb1e952bba9eaed4ba"
+checksum = "0504c8f18e7c9afe86c77986087e3c953fdfc3a5aee76abd0208edf6ab3f863b"
 dependencies = [
  "blake3-servil-version",
 ]
 
 [[package]]
 name = "blake3-servil-version"
-version = "0.12.0+45a23f074c045ba970b00cd1a96d568fee8f7138"
+version = "0.14.0+e639307ba389f1531b964764405094269eee6373"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3360fcf56b8c8707d84d4e52f68f1058a047ba82ddadc2b00290de4febc5b370"
+checksum = "72286b40038707c0d3440858172171bfca38efc9b2432d10fa40133f2174774d"
 
 [[package]]
 name = "git-bolt"
-version = "1.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "44889ca356e4aa1ee4d6e586e549bdb4af5e2dfa89a7d0b75f2a83294697d0aa"
+version = "1.2.1+dev"
+source = "git+https://github.com/servil-software-factory/git-bolt.git?rev=c40379fa796334510aa040ccb5d58414e61a75a8#c40379fa796334510aa040ccb5d58414e61a75a8"
 dependencies = [
  "blake3-servil-core",
 ]
