@@ -57,7 +57,7 @@ jobs:
           jj --version
           cargo nextest --version
 
-      - name: Format, counts, clippy, rustdoc, nextest, smoke test, and planted-fault controls
+      - name: Format, counts, clippy, rustdoc, nextest, and clean-$HOME smoke test
         run: |
           cargo fetch --locked
           cargo fmt -- --check
@@ -67,13 +67,17 @@ jobs:
           cargo nextest run --locked
           cargo build --locked --bins
           python3 tools/smoke_user_env.py --bin-dir target/debug
-          python3 tools/controls.py
+
+      - name: Run planted-fault controls (Linux)
+        if: matrix.target.os == 'ubuntu-24.04'
+        run: python3 tools/controls.py
 
       - name: Run causal RED->GREEN check on pull requests (cargo-causal)
         if: github.event_name == 'pull_request' && matrix.target.os == 'ubuntu-24.04'
         env:
           CARGO_CAUSAL_REPO: https://github.com/servil-software-factory/cargo-causal.git
-          CARGO_CAUSAL_SHA: 1d361f1110913383a4b99d883ef0853981f5f8e3
+          CARGO_CAUSAL_SHA: 64e0bccce3ed4e5269c8dbfeeb66a769e15eb3b9
+          CARGO_CAUSAL_PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           set -euo pipefail
           rm -rf /tmp/cargo-causal-src
