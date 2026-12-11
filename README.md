@@ -26,7 +26,7 @@ cargo install --git https://github.com/servil-software-factory/jj-bolt --locked
 jj-bolt enable --with-template
 ```
 
-`jj-bolt enable` sets two entries in your `jj` config (`~/.config/jj/config.toml`, or pass `--repo` for one repository), and `--with-template` adds the `bolt_badge` log template so `+blake3-` pinned refs and `Bolt-*` trailers display a visual `[bolt]` cue in `jj log`, `jjui`, and `lazyjj` (use `jj bolt log` or `jj bolt check` for cryptographic verification):
+`jj-bolt enable` sets two entries in your `jj` config (`~/.config/jj/config.toml`, or pass `--repo` for one repository, `--print` to emit the canonical TOML to stdout without touching any file on disk for declarative / read-only NixOS / Home Manager setups, or `--config <PATH>` to write a standalone drop-in file such as `~/.config/jj/conf.d/jj-bolt.toml`), and `--with-template` adds the `bolt_badge` log template so `+blake3-` pinned refs and `Bolt-*` trailers display a visual `[bolt]` cue in `jj log`, `jjui`, and `lazyjj` (use `jj bolt log` or `jj bolt check` for cryptographic verification):
 
 ```toml
 [git]
@@ -52,7 +52,7 @@ From then on, keep typing plain `jj`:
 Once enabled, you can invoke `jj-bolt` directly or via `jj bolt ...`:
 
 ```sh
-jj-bolt enable [--user | --repo] [--with-template]  # configure jj (default: --user)
+jj-bolt enable [--user | --repo | --print | --config <path>] [--with-template]  # configure jj (default: --user)
 jj-bolt disable [--user | --repo]                   # restore prior git.executable-path & clean managed config
 jj bolt fsck                                        # verify BLAKE3 chains across all refs in jj's Git store
 jj bolt log [-r <revset>]                           # verify invisible bolt-tree headers & print short BLAKE3 IDs

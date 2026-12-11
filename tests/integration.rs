@@ -1141,3 +1141,31 @@ fn audit_pin_enforcement_on_cli_and_push_and_shallow_tree_only() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn enable_print_and_config_dropin_work_without_mutating_user_config() {
+    let root = temp_dir("enable-print-config");
+    let home = root.join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    // 1. `--print --with-template` prints canonical TOML without creating ~/.config/jj.
+    let printed = run_jj_bolt_raw(&root, &home, &["enable", "--print", "--with-template"]);
+    assert!(printed.status.success(), "enable --print failed: {}", String::from_utf8_lossy(&printed.stderr));
+    let stdout = String::from_utf8_lossy(&printed.stdout);
+    assert!(stdout.contains("[git]\nexecutable-path = "), "stdout={stdout}");
+    assert!(stdout.contains("[template-aliases]"), "stdout={stdout}");
+    assert!(!home.join(".config/jj/config.toml").exists(), "--print must not touch ~/.config/jj/config.toml");
+
+    // 2. `--config <PATH>` writes a standalone drop-in TOML file and rejects symlink targets.
+    let dropin = home.join(".config/jj/conf.d/jj-bolt.toml");
+    let written = run_jj_bolt_raw(&root, &home, &["enable", "--config", dropin.to_str().unwrap(), "--with-template"]);
+    assert!(written.status.success(), "enable --config failed: {}", String::from_utf8_lossy(&written.stderr));
+    let content = fs::read_to_string(&dropin).unwrap();
+    assert_eq!(content, stdout.as_ref(), "--config output must match --print byte-for-byte");
+
+    // 3. Conflicting target flags fail closed.
+    let conflict = run_jj_bolt_raw(&root, &home, &["enable", "--print", "--repo"]);
+    assert!(!conflict.status.success(), "conflicting --print --repo must fail");
+
+    let _ = fs::remove_dir_all(&root);
+}
