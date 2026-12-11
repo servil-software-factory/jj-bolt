@@ -15,7 +15,9 @@ use git_bolt::git::{GitOid, GitRepo};
 use git_bolt::hex::{agree, decode_lower_hex, extract_blake3_pin_from_refname, to_hex};
 use git_bolt::hooks::{format_verify_report_oid_human, inspect_revision_oid, read_bounded_stdin, set_missing_policy};
 use std::env;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 /// Recommended 3-line `jj` `template-aliases` snippet highlighting `+blake3-`
@@ -27,7 +29,8 @@ const USAGE: &str = "\
 jj-bolt — transparent, zero-friction BLAKE3 integrity for Jujutsu (jj) (pre-1.0 experimental)
 
 Core commands:
-  jj-bolt enable [--user | --repo] [--with-template]  configure jj to use jj-bolt-git (default: --user)
+  jj-bolt enable [--user | --repo | --print | --config <path>] [--with-template]
+                                                      configure jj to use jj-bolt-git (default: --user)
   jj-bolt disable [--user | --repo]                   remove jj-bolt config from jj (default: --user)
   jj-bolt fsck                                        verify BLAKE3 chains across all refs in jj's Git store
   jj-bolt check [<rev>] [--expect <64-hex>] [--no-shallow]  verify a jj revset / Git rev
@@ -207,27 +210,171 @@ fn parse_scope_and_preflight(args: &[String], allow_template: bool, cmd: &str, e
     Ok((scope_flag, with_template))
 }
 
-fn cmd_enable(args: &[String]) -> Result<i32, String> {
-    let (sf, with_template) = parse_scope_and_preflight(args, true, "enable", "--user, --repo, or --with-template")?;
-    let shim = resolve_shim_path();
+#[derive(Debug, PartialEq, Eq)]
+enum EnableTarget {
+    Scope(&'static str),
+    Print,
+    ConfigFile(PathBuf),
+}
 
-    if let Some(prev_git) = jj_config_get_in_scope(sf, "git.executable-path") {
-        let prev_unq = unquote_toml_string(&prev_git);
-        if !prev_unq.is_empty() && prev_unq != "git" && !prev_unq.ends_with("jj-bolt-git") {
-            let _ = jj_cmd(&["config", "set", sf, "jj-bolt.saved-git-path", &prev_unq]);
+fn toml_basic_string(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let code = c as u32;
+                out.push_str(&format!("\\u{code:04X}"));
+            }
+            c => out.push(c),
         }
     }
-    jj_cmd(&["config", "set", sf, "git.executable-path", &shim])?;
-    set_if_absent_managed(sf, "aliases.bolt", "[\"util\", \"exec\", \"--\", \"jj-bolt\"]", "jj-bolt.managed-alias")?;
+    out.push('"');
+    out
+}
 
+/// Format the canonical `jj` TOML configuration snippet for `jj-bolt enable --print`
+/// and `jj-bolt enable --config <PATH>` (safe for declarative / read-only Nix configs).
+pub fn format_enable_toml(shim: &str, with_template: bool) -> String {
+    let mut out = format!("[git]\nexecutable-path = {}\n\n[aliases]\nbolt = [\"util\", \"exec\", \"--\", \"jj-bolt\"]\n", toml_basic_string(shim),);
     if with_template {
-        set_if_absent_managed(sf, "template-aliases.'bolt_badge(c)'", BOLT_BADGE_ALIAS, "jj-bolt.managed-badge-alias")?;
-        set_if_absent_managed(sf, "templates.log", BOLT_LOG_TEMPLATE, "jj-bolt.managed-log-template")?;
+        out.push_str(&format!(
+            "\n[template-aliases]\n'bolt_badge(c)' = {}\n\n[templates]\nlog = {}\n",
+            toml_basic_string(BOLT_BADGE_ALIAS),
+            toml_basic_string(BOLT_LOG_TEMPLATE),
+        ));
     }
+    out
+}
 
-    let tmpl_note = if with_template { ", bolt_badge template installed" } else { "" };
-    println!("Enabled jj-bolt ({} jj config: git.executable-path = {shim:?}{tmpl_note}; no Git 2.56 required).", sf.trim_start_matches('-'));
-    Ok(0)
+fn parse_enable_args(args: &[String]) -> Result<(EnableTarget, bool), String> {
+    let mut target: Option<EnableTarget> = None;
+    let mut with_template = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--user" | "--global" => {
+                if target.is_some() {
+                    return Err("enable: specify at most one of --user, --repo, --print, or --config <path>".into());
+                }
+                target = Some(EnableTarget::Scope("--user"));
+            }
+            "--repo" | "--local" => {
+                if target.is_some() {
+                    return Err("enable: specify at most one of --user, --repo, --print, or --config <path>".into());
+                }
+                target = Some(EnableTarget::Scope("--repo"));
+            }
+            "--print" => {
+                if target.is_some() {
+                    return Err("enable: specify at most one of --user, --repo, --print, or --config <path>".into());
+                }
+                target = Some(EnableTarget::Print);
+            }
+            "--config" => {
+                if target.is_some() {
+                    return Err("enable: specify at most one of --user, --repo, --print, or --config <path>".into());
+                }
+                i += 1;
+                let path = args.get(i).ok_or("enable: --config requires a file path")?;
+                if path.is_empty() {
+                    return Err("enable: --config requires a non-empty file path".into());
+                }
+                target = Some(EnableTarget::ConfigFile(PathBuf::from(path)));
+            }
+            "--with-template" => with_template = true,
+            other => {
+                return Err(format!("unknown option for enable: {other} (expected --user, --repo, --print, --config <path>, or --with-template)"));
+            }
+        }
+        i += 1;
+    }
+    Ok((target.unwrap_or(EnableTarget::Scope("--user")), with_template))
+}
+
+fn write_enable_config_file(path: &Path, content: &str) -> Result<(), String> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err(format!("refusing to write through symlink {}", path.display()));
+        }
+        if meta.is_dir() {
+            return Err(format!("--config path {} is a directory, expected a TOML file", path.display()));
+        }
+    }
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| format!("failed to create parent dir {}: {e}", parent.display()))?;
+    let base = path.file_name().and_then(|n| n.to_str()).unwrap_or("jj-bolt.toml");
+    let pid = std::process::id();
+    let mut tmp_path = None;
+    for attempt in 0u32..32 {
+        let candidate = parent.join(format!(".{base}.jj-bolt-tmp-{pid}-{attempt}"));
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(mut f) => {
+                if let Err(e) = f.write_all(content.as_bytes()).and_then(|()| f.sync_all()) {
+                    let _ = fs::remove_file(&candidate);
+                    return Err(format!("failed to write {}: {e}", path.display()));
+                }
+                tmp_path = Some(candidate);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("failed to create temp file beside {}: {e}", path.display())),
+        }
+    }
+    let tmp = tmp_path.ok_or_else(|| format!("failed to allocate unique temp file beside {}", path.display()))?;
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("failed to move temp config into {}: {e}", path.display()));
+    }
+    Ok(())
+}
+
+fn cmd_enable(args: &[String]) -> Result<i32, String> {
+    let (target, with_template) = parse_enable_args(args)?;
+    let shim = resolve_shim_path();
+
+    match target {
+        EnableTarget::Print => {
+            print!("{}", format_enable_toml(&shim, with_template));
+            Ok(0)
+        }
+        EnableTarget::ConfigFile(path) => {
+            let content = format_enable_toml(&shim, with_template);
+            write_enable_config_file(&path, &content)?;
+            let tmpl_note = if with_template { ", bolt_badge template included" } else { "" };
+            println!("Wrote jj-bolt config to {} (git.executable-path = {shim:?}{tmpl_note}).", path.display());
+            Ok(0)
+        }
+        EnableTarget::Scope(sf) => {
+            let _ = jj_cmd(&["--version"])?;
+            // L3: `--repo` outside a repository must fail clearly instead of reporting success.
+            if sf == "--repo" {
+                let _ = find_jj_git_root()?;
+            }
+            if let Some(prev_git) = jj_config_get_in_scope(sf, "git.executable-path") {
+                let prev_unq = unquote_toml_string(&prev_git);
+                if !prev_unq.is_empty() && prev_unq != "git" && !prev_unq.ends_with("jj-bolt-git") {
+                    let _ = jj_cmd(&["config", "set", sf, "jj-bolt.saved-git-path", &prev_unq]);
+                }
+            }
+            jj_cmd(&["config", "set", sf, "git.executable-path", &shim])?;
+            set_if_absent_managed(sf, "aliases.bolt", "[\"util\", \"exec\", \"--\", \"jj-bolt\"]", "jj-bolt.managed-alias")?;
+
+            if with_template {
+                set_if_absent_managed(sf, "template-aliases.'bolt_badge(c)'", BOLT_BADGE_ALIAS, "jj-bolt.managed-badge-alias")?;
+                set_if_absent_managed(sf, "templates.log", BOLT_LOG_TEMPLATE, "jj-bolt.managed-log-template")?;
+            }
+
+            let tmpl_note = if with_template { ", bolt_badge template installed" } else { "" };
+            println!("Enabled jj-bolt ({} jj config: git.executable-path = {shim:?}{tmpl_note}; no Git 2.56 required).", sf.trim_start_matches('-'));
+            Ok(0)
+        }
+    }
 }
 
 fn cmd_disable(args: &[String]) -> Result<i32, String> {
@@ -661,4 +808,57 @@ fn cmd_release_meta(args: &[String]) -> Result<i32, String> {
     let prov = load_verified_provenance(rev.as_deref().unwrap_or("@"))?;
     print!("{}", format_release_meta(&prov, &fmt)?);
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_enable_toml_escapes_and_handles_template_flag() {
+        let plain = format_enable_toml(r#"/nix/store/abc-"1"/bin/jj-bolt-git"#, false);
+        assert!(plain.contains(r#"executable-path = "/nix/store/abc-\"1\"/bin/jj-bolt-git""#));
+        assert!(plain.contains(r#"bolt = ["util", "exec", "--", "jj-bolt"]"#));
+        assert!(!plain.contains("[templates]"));
+
+        let with_t = format_enable_toml("jj-bolt-git", true);
+        assert!(with_t.contains("[template-aliases]"));
+        assert!(with_t.contains(&toml_basic_string(BOLT_BADGE_ALIAS)));
+        assert!(with_t.contains(&toml_basic_string(BOLT_LOG_TEMPLATE)));
+    }
+
+    #[test]
+    fn parse_enable_args_enforces_mutually_exclusive_targets() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        assert_eq!(parse_enable_args(&s(&[])).unwrap(), (EnableTarget::Scope("--user"), false));
+        assert_eq!(parse_enable_args(&s(&["--print", "--with-template"])).unwrap(), (EnableTarget::Print, true));
+        assert_eq!(parse_enable_args(&s(&["--config", "/tmp/jj-bolt.toml"])).unwrap(), (EnableTarget::ConfigFile(PathBuf::from("/tmp/jj-bolt.toml")), false));
+        assert!(parse_enable_args(&s(&["--print", "--repo"])).is_err());
+        assert!(parse_enable_args(&s(&["--print", "--config", "/tmp/a.toml"])).is_err());
+        assert!(parse_enable_args(&s(&["--config"])).is_err());
+        assert!(parse_enable_args(&s(&["--config", ""])).is_err());
+        assert!(parse_enable_args(&s(&["--bogus"])).is_err());
+    }
+
+    #[test]
+    fn write_enable_config_file_writes_atomically_and_rejects_symlinks() {
+        let dir = env::temp_dir().join(format!("jj-bolt-cli-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("conf.d/jj-bolt.toml");
+        let body = format_enable_toml("jj-bolt-git", true);
+        write_enable_config_file(&target, &body).unwrap();
+        assert_eq!(fs::read_to_string(&target).unwrap(), body);
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("link.toml");
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            let err = write_enable_config_file(&link, &body).unwrap_err();
+            assert!(err.contains("symlink"), "unexpected error: {err}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
